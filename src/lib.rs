@@ -172,6 +172,7 @@ fn handle_input(
     audio_data: &Arc<Mutex<Data>>,
     config: &Config,
 ) {
+    let mut stdout = stdout();
     //TODO: Figure out if it is always stereo
     // every 2 because stereo
     for &sample in samples.iter().step_by(2) {
@@ -195,9 +196,10 @@ fn handle_input(
                 .iter()
                 .enumerate()
                 .skip(1) // to skip voltage offset
-                .map(|(f, amp)| {
-                    let f = f as f32 * buffer.sample_rate as f32 / buffer.len as f32;
-                    if f <= config.energy_max_freq {
+                .map(|(i, amp)| {
+                    // compute frequency
+                    let f = i as f32 * buffer.sample_rate as f32 / buffer.len as f32;
+                    if f <= config.energy_max_freq && f > config.energy_min_freq {
                         f * amp.norm_sqr()
                     } else {
                         0.0
@@ -207,11 +209,17 @@ fn handle_input(
                 / buffer.output.len() as f32;
 
             // compute spectral flux
-            let spectral_flux = zip(&buffer.output, prev_fft)
-                .skip(1)
-                .fold(0.0, |val, (cur, prev)| {
-                    0.0f32.max(cur.norm() - prev.norm()) + val
-                });
+            let spectral_flux = zip(&buffer.output, prev_fft).enumerate().skip(1).fold(
+                0.0,
+                |val, (i, (cur, prev))| {
+                    let f = i as f32 * buffer.sample_rate as f32 / buffer.len as f32;
+                    if f <= config.spectral_flux_max_freq && f > config.spectral_flux_min_freq {
+                        0.0f32.max(cur.norm() - prev.norm()) + val
+                    } else {
+                        0.0
+                    }
+                },
+            );
 
             // update mean, sd and stat_window
             let tmp_inv = 1.0 / (buffer.stat_window_size) as f32;
@@ -257,6 +265,7 @@ fn handle_input(
             }
 
             let spectral_flux = if above && buffer.spectral_flux_var != 0.0 {
+                writeln!(stdout, "HELLO").unwrap();
                 (spectral_flux - buffer.spectral_flux_mean) / buffer.spectral_flux_var.sqrt()
             } else {
                 0.0
@@ -268,21 +277,23 @@ fn handle_input(
                 0.0
             };
 
-            let mut stdout = stdout();
-            stdout.execute(cursor::MoveUp(3_u16)).unwrap();
-            stdout
-                .execute(terminal::Clear(terminal::ClearType::FromCursorDown))
-                .unwrap();
+            /*
+                let mut stdout = stdout();
+                stdout.execute(cursor::MoveUp(3_u16)).unwrap();
+                stdout
+                    .execute(terminal::Clear(terminal::ClearType::FromCursorDown))
+                    .unwrap();
+            */
 
             let mut audio_data = audio_data.lock().unwrap();
             audio_data.spectral_flux = spectral_flux;
-            writeln!(stdout, "spectral_flux: {}", audio_data.spectral_flux).unwrap();
+            //writeln!(stdout, "spectral_flux: {}", audio_data.spectral_flux).unwrap();
 
             if energy > 0.2 {
                 audio_data.onset_counter += 1;
             }
-            writeln!(stdout, "energy: {}", energy).unwrap();
-            writeln!(stdout, "signal phase: {}", audio_data.onset_counter).unwrap();
+            // writeln!(stdout, "energy: {}", energy).unwrap();
+            //writeln!(stdout, "signal phase: {}", audio_data.onset_counter).unwrap();
             return;
         }
     }
