@@ -1,0 +1,11 @@
+[package]
+name = "rt_sonic"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cpal = "0.17.1"
+crossterm = "0.29.0"
+promptly = "0.3.1"
+realfft = "3.5.0"
+thiserror = "2.0.17"
