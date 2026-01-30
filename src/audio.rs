@@ -9,8 +9,6 @@ use crate::config::Config;
 use crate::data::Data;
 use crate::error::RTSonicError;
 
-
-
 fn print_audio_analysis_bars(spectral_flux: f32, energy: f32) {
     // Use carriage return to overwrite the previous line
     // Show both values on a single line for cleaner output
@@ -41,8 +39,6 @@ fn print_value_bar_no_label(value: f32) {
     // Print just the bar part (no label)
     let _ = write!(stdout(), "{}{}|", bar, padding);
 }
-
-
 
 pub fn init(
     config: Config,
@@ -140,7 +136,7 @@ fn handle_input(
                     if f <= spectral_flux_max_freq && f > spectral_flux_min_freq {
                         0.0f32.max(cur.norm() - prev.norm()) + val
                     } else {
-                        0.0
+                        val
                     }
                 },
             );
