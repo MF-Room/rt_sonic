@@ -1,5 +1,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use promptly::prompt_default;
+use std::f32::NEG_INFINITY;
 use std::io::{Write, stdout};
 use std::iter::zip;
 use std::sync::{Arc, Mutex};
@@ -9,26 +10,30 @@ use crate::config::Config;
 use crate::data::Data;
 use crate::error::RTSonicError;
 
-fn print_audio_analysis_bars(spectral_flux: f32, energy: f32) {
+fn print_audio_analysis_bars(spectral_flux: f32, energy: f32, onset_counter: u32) {
     // Use carriage return to overwrite the previous line
-    // Show both values on a single line for cleaner output
-    let _ = write!(stdout(), "\rSF: {:.2} |", spectral_flux);
+    // Show both values and onset counter on a single line for cleaner output
+    // Clear the entire line first to handle variable-length negative numbers
+    let _ = write!(stdout(), "\r\x1B[K"); // Clear entire line
+    let _ = write!(stdout(), "SF: {:.2} |", spectral_flux);
     print_value_bar_no_label(spectral_flux);
     let _ = write!(stdout(), "  E: {:.2} |", energy);
     print_value_bar_no_label(energy);
+    let _ = write!(stdout(), "  Onsets: {}", onset_counter);
     let _ = stdout().flush();
 }
 
 fn print_value_bar_no_label(value: f32) {
-    // Scale the value to be between 0 and 1 for display
+    // Scale the value to be between 0 and 3.0 for display
     // We'll use a fixed width of 25 characters for the bar (shorter for compact display)
     const BAR_WIDTH: usize = 25;
+    const MAX_VALUE: f32 = 3.0;
 
     // Ensure the value is non-negative
     let display_value = value.max(0.0);
 
     // Scale to bar width, but cap at BAR_WIDTH
-    let bar_length = (display_value * BAR_WIDTH as f32)
+    let bar_length = (display_value * BAR_WIDTH as f32 / MAX_VALUE)
         .min(BAR_WIDTH as f32)
         .round() as usize;
 
@@ -187,21 +192,21 @@ fn handle_input(
             let spectral_flux = if above && buffer.spectral_flux_var != 0.0 {
                 (spectral_flux - buffer.spectral_flux_mean) / buffer.spectral_flux_var.sqrt()
             } else {
-                0.0
+                NEG_INFINITY
             };
 
             let energy = if above && buffer.energy_var != 0.0 {
                 (energy - buffer.energy_mean) / buffer.energy_var.sqrt()
             } else {
-                0.0
+                NEG_INFINITY
             };
 
             let mut audio_data = audio_data.lock().unwrap();
             audio_data.spectral_flux = spectral_flux;
             audio_data.energy = energy;
 
-            // Print the spectral flux and energy as horizontal bars (overwriting previous output)
-            print_audio_analysis_bars(spectral_flux, energy);
+            // Print the spectral flux, energy, and onset counter (overwriting previous output)
+            print_audio_analysis_bars(spectral_flux, energy, audio_data.onset_counter);
 
             if energy > 0.2 {
                 audio_data.onset_counter += 1;
