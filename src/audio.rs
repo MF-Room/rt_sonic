@@ -11,15 +11,26 @@ use crate::data::Data;
 use crate::error::RTSonicError;
 
 fn print_audio_analysis_bars(spectral_flux: f32, energy: f32, onset_counter: u32) {
-    // Use carriage return to overwrite the previous line
-    // Show both values and onset counter on a single line for cleaner output
-    // Clear the entire line first to handle variable-length negative numbers
-    let _ = write!(stdout(), "\r\x1B[K"); // Clear entire line
-    let _ = write!(stdout(), "SF: {:.2} |", spectral_flux);
+    // Clear three lines by moving to the beginning and clearing three times
+    // First clear the current line (onset counter line)
+    let _ = write!(stdout(), "\r\x1B[K");
+    // Move up and clear the energy line
+    let _ = write!(stdout(), "\x1B[1A\r\x1B[K");
+    // Move up and clear the spectral flux line
+    let _ = write!(stdout(), "\x1B[1A\r\x1B[K");
+
+    // Print spectral flux on first line with fixed width padding
+    let _ = write!(stdout(), "SF: {:6.2} |", spectral_flux);
     print_value_bar_no_label(spectral_flux);
-    let _ = write!(stdout(), "  E: {:.2} |", energy);
+    let _ = write!(stdout(), "\n");
+
+    // Print energy on second line with fixed width padding
+    let _ = write!(stdout(), "E:  {:6.2} |", energy);
     print_value_bar_no_label(energy);
-    let _ = write!(stdout(), "  Onsets: {}", onset_counter);
+    let _ = write!(stdout(), "\n");
+
+    // Print onset counter on third line
+    let _ = write!(stdout(), "Onsets: {}", onset_counter);
     let _ = stdout().flush();
 }
 
@@ -208,9 +219,10 @@ fn handle_input(
             // Print the spectral flux, energy, and onset counter (overwriting previous output)
             print_audio_analysis_bars(spectral_flux, energy, audio_data.onset_counter);
 
-            if energy > 0.2 {
+            if energy > 0.2 && buffer.prev_energy < 0.2 {
                 audio_data.onset_counter += 1;
             }
+            buffer.prev_energy = energy;
             return;
         }
     }
