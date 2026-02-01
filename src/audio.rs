@@ -35,20 +35,21 @@ fn print_audio_analysis_bars(spectral_flux: f32, energy: f32, onset_counter: u32
 }
 
 fn print_value_bar_no_label(value: f32) {
-    // Scale the value to be between 0 and 3.0 for display
-    // We'll use a fixed width of 25 characters for the bar (shorter for compact display)
-    const BAR_WIDTH: usize = 25;
-    const MAX_VALUE: f32 = 3.0;
+    // Scale the value to be between -4.0 and 4.0 for display
+    // Use a longer bar width of 50 characters for better visibility
+    const BAR_WIDTH: usize = 50;
+    const MAX_VALUE: f32 = 4.0;
+    const MIN_VALUE: f32 = -4.0;
 
-    // Ensure the value is non-negative
-    let display_value = value.max(0.0);
+    // Clamp the value to the range [-4.0, 4.0]
+    let clamped_value = value.clamp(MIN_VALUE, MAX_VALUE);
 
-    // Scale to bar width, but cap at BAR_WIDTH
-    let bar_length = (display_value * BAR_WIDTH as f32 / MAX_VALUE)
-        .min(BAR_WIDTH as f32)
+    // Calculate bar length for the full range (-4.0 to 4.0)
+    // This gives us a center point at 0.0
+    let bar_length = ((clamped_value - MIN_VALUE) * BAR_WIDTH as f32 / (MAX_VALUE - MIN_VALUE))
         .round() as usize;
 
-    // Create the bar string
+    // Create the bar string with center at 0.0
     let bar = "=".repeat(bar_length);
     let padding = " ".repeat(BAR_WIDTH - bar_length);
 
