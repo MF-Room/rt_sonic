@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct Data {
-    pub onset_counter: u32,
     pub spectral_flux: f32,
+    pub bpm_sf: f32,
     pub energy: f32,
 }
 
@@ -35,15 +35,16 @@ impl AudioAnalysis {
         data.spectral_flux
     }
     
+    /// Get the BPM spectral flux value
+    pub fn get_bpm_sf(&self) -> f32 {
+        let data = self.data.lock().unwrap();
+        data.bpm_sf
+    }
+
     /// Get the energy value
     pub fn get_energy(&self) -> f32 {
         let data = self.data.lock().unwrap();
         data.energy
     }
     
-    /// Get the onset counter value
-    pub fn get_onset_counter(&self) -> u32 {
-        let data = self.data.lock().unwrap();
-        data.onset_counter
-    }
 }
