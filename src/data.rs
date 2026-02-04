@@ -7,6 +7,7 @@ pub struct Data {
     pub spectral_flux: f32,
     pub bpm_sf: f32,
     pub energy: f32,
+    pub bpm: Option<f32>,
 }
 
 /// Main audio analysis structure
@@ -46,5 +47,11 @@ impl AudioAnalysis {
         let data = self.data.lock().unwrap();
         data.energy
     }
-    
+
+    /// Get the BPM value
+    pub fn get_bpm(&self) -> Option<f32> {
+        let data = self.data.lock().unwrap();
+        data.bpm
+    }
+
 }

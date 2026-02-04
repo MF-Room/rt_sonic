@@ -10,10 +10,12 @@ use crate::config::Config;
 use crate::data::Data;
 use crate::error::RTSonicError;
 
-fn print_audio_analysis_bars(spectral_flux: f32, energy: f32) {
-    // Clear two lines by moving to the beginning and clearing two times
-    // First clear the current line (energy line)
+fn print_audio_analysis_bars(spectral_flux: f32, energy: f32, bpm: Option<f32>) {
+    // Clear three lines by moving to the beginning and clearing three times
+    // First clear the current line (BPM line)
     let _ = write!(stdout(), "\r\x1B[K");
+    // Move up and clear the energy line
+    let _ = write!(stdout(), "\x1B[1A\r\x1B[K");
     // Move up and clear the spectral flux line
     let _ = write!(stdout(), "\x1B[1A\r\x1B[K");
 
@@ -25,6 +27,14 @@ fn print_audio_analysis_bars(spectral_flux: f32, energy: f32) {
     // Print energy on second line with fixed width padding
     let _ = write!(stdout(), "E:  {:6.2} |", energy);
     print_value_bar_no_label(energy);
+    let _ = write!(stdout(), "\n");
+
+    // Print BPM on third line
+    if let Some(bpm_value) = bpm {
+        let _ = write!(stdout(), "BPM: {:6.1}", bpm_value);
+    } else {
+        let _ = write!(stdout(), "BPM: {:6}", "N/A");
+    }
     let _ = stdout().flush();
 }
 
@@ -201,8 +211,9 @@ fn handle_input(
             }
 
             // BPM
-            if buffer.count <= buffer.bpm_window_size as u64 {
+            let bpm = if buffer.count <= buffer.bpm_window_size as u64 {
                 buffer.bpm_input_no_window.push_front(bpm_sf);
+                None
             } else {
                 buffer.bpm_input_no_window.pop_back().unwrap();
                 buffer.bpm_input_no_window.push_front(bpm_sf);
@@ -219,24 +230,28 @@ fn handle_input(
                     .unwrap();
 
                 //get bpm
-                let probable_bpm = buffer.bpm_output.iter().enumerate().skip(1).fold(
-                    (0.0, 0.0),
-                    |(f, max), (i, val)| {
+                let bpm = buffer
+                    .bpm_output
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .fold((0.0, 0.0), |(f, max), (i, val)| {
                         if val.norm() > max {
                             let f_ = (60 * i) as f32 * buffer.sample_rate as f32
                                 / buffer.len as f32
                                 / buffer.bpm_window_size as f32;
-                            return if f_ > 60.0 && f_ < 200.0 {
+                            let (min_bpm, max_bpm) = config.get_bpm_range();
+                            return if f_ >= min_bpm as f32 && f_ < max_bpm as f32 {
                                 (f_, val.norm())
                             } else {
                                 (f, max)
                             };
                         }
                         (f, max)
-                    },
-                );
-                writeln!(stdout(), "{}", probable_bpm.0);
-            }
+                    })
+                    .0;
+                Some(bpm)
+            };
 
             //check if there is at least one value above the threshold
             let threshold = 5.0;
@@ -264,9 +279,10 @@ fn handle_input(
             audio_data.spectral_flux = spectral_flux;
             audio_data.bpm_sf = bpm_sf;
             audio_data.energy = energy;
+            audio_data.bpm = bpm;
 
             // Print the spectral flux, energy, and onset counter (overwriting previous output)
-            //print_audio_analysis_bars(spectral_flux, energy);
+            print_audio_analysis_bars(spectral_flux, energy, bpm);
 
             return;
         }

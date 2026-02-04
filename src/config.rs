@@ -10,6 +10,8 @@ pub struct Config {
     bpm_min_freq: f32,
     bpm_max_freq: f32,
     bpm_window_duration: u32, //in seconds
+    min_bpm: u32,
+    max_bpm: u32,
 }
 
 impl Default for Config {
@@ -26,6 +28,8 @@ impl Default for Config {
             bpm_min_freq: 40.0,
             bpm_max_freq: 200.0,
             bpm_window_duration: 15,
+            min_bpm: 50,
+            max_bpm: 200,
         }
     }
 }
@@ -94,8 +98,12 @@ impl Config {
         (self.spectral_flux_min_freq, self.spectral_flux_max_freq)
     }
 
-    /// Get the onset BPM frequency range
+    /// Get the BPM frequency range
     pub fn get_bpm_frequency_range(&self) -> (f32, f32) {
         (self.bpm_min_freq, self.bpm_max_freq)
+    }
+
+    pub fn get_bpm_range(&self) -> (u32, u32) {
+        (self.min_bpm, self.max_bpm)
     }
 }
