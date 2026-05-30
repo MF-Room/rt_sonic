@@ -2,12 +2,13 @@ use std::sync::{Arc, Mutex};
 
 /// Audio analysis data structure
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Data {
     pub spectral_flux: f32,
     pub bpm_sf: f32,
     pub energy: f32,
     pub bpm: Option<f32>,
+    pub bpms: Vec<f32>,
 }
 
 /// Main audio analysis structure
@@ -24,18 +25,18 @@ impl AudioAnalysis {
             _stream: stream,
         }
     }
-    
+
     /// Get the current audio analysis data
     pub fn get_data(&self) -> Arc<Mutex<Data>> {
         Arc::clone(&self.data)
     }
-    
+
     /// Get the spectral flux value
     pub fn get_spectral_flux(&self) -> f32 {
         let data = self.data.lock().unwrap();
         data.spectral_flux
     }
-    
+
     /// Get the BPM spectral flux value
     pub fn get_bpm_sf(&self) -> f32 {
         let data = self.data.lock().unwrap();
@@ -54,4 +55,9 @@ impl AudioAnalysis {
         data.bpm
     }
 
+    /// Get the BPM value
+    pub fn get_bpms(&self) -> Vec<f32> {
+        let data = self.data.lock().unwrap();
+        data.bpms.clone()
+    }
 }

@@ -1,7 +1,6 @@
 /// Configuration for audio analysis
 #[derive(Debug, Clone)]
 pub struct Config {
-    fft_size: usize,
     window_duration: u32, //in seconds
     energy_min_freq: f32,
     energy_max_freq: f32,
@@ -12,14 +11,12 @@ pub struct Config {
     bpm_window_duration: u32, //in seconds
     min_bpm: u32,
     max_bpm: u32,
+    sampling_frequency: f32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            fft_size: 2048, //TODO: look if there is not a way to automatize the selection of this,
-            //maybe based on the sampling rate, in order to get the smallest
-            //frequency
             window_duration: 10,
             energy_min_freq: 20.0,
             energy_max_freq: 20000.0,
@@ -30,6 +27,7 @@ impl Default for Config {
             bpm_window_duration: 15,
             min_bpm: 50,
             max_bpm: 200,
+            sampling_frequency: 44100.0,
         }
     }
 }
@@ -38,12 +36,6 @@ impl Config {
     /// Create a new Config with default values
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Set the FFT size
-    pub fn with_fft_size(mut self, size: usize) -> Self {
-        self.fft_size = size;
-        self
     }
 
     /// Set the window duration in seconds
@@ -73,11 +65,6 @@ impl Config {
         self
     }
 
-    /// Get the FFT size
-    pub fn get_fft_size(&self) -> usize {
-        self.fft_size
-    }
-
     /// Get the window duration
     pub fn get_window_duration(&self) -> u32 {
         self.window_duration
@@ -105,5 +92,9 @@ impl Config {
 
     pub fn get_bpm_range(&self) -> (u32, u32) {
         (self.min_bpm, self.max_bpm)
+    }
+
+    pub fn get_sampling_frequency(&self) -> f32 {
+        self.sampling_frequency
     }
 }

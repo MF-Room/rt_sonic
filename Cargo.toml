@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+circular-buffer = "1.2.0"
 cpal = "0.17.1"
+itertools = "0.14.0"
 promptly = "0.3.1"
 realfft = "3.5.0"
 thiserror = "2.0.17"
