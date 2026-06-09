@@ -1,4 +1,6 @@
-use cpal::{BuildStreamError, DefaultStreamConfigError, DeviceNameError, DevicesError, PlayStreamError};
+use cpal::{
+    BuildStreamError, DefaultStreamConfigError, DeviceNameError, DevicesError, PlayStreamError,
+};
 use promptly::ReadlineError;
 use thiserror::Error;
 

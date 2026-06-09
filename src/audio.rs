@@ -4,10 +4,15 @@ use promptly::prompt_default;
 use realfft::num_complex::Complex32;
 use std::sync::{Arc, Mutex};
 
-use crate::buffer::{Buffer, FFT_SIZE, ONSET_SAMPLES};
+use crate::buffer::Buffer;
 use crate::config::Config;
 use crate::data::Data;
 use crate::error::RTSonicError;
+
+pub const FFT_SIZE: usize = 1024;
+pub const NOVELTY_SAMPLES: usize = 2000;
+pub const MIN_BPM: f32 = 60.0;
+pub const MAX_BPM: f32 = 200.0;
 
 pub fn init(
     config: Config,
@@ -52,7 +57,7 @@ pub fn init(
 
 // todo: make this more readable
 fn bpm_estimation(buffer: &mut Buffer, audio_data: &Arc<Mutex<Data>>, config: &Config) {
-    buffer.onset_input = buffer.onset_envelope.iter().copied().collect();
+    buffer.onset_input = buffer.novelty_fn.iter().copied().collect();
     buffer
         .bpm_r2c
         .process_with_scratch(
@@ -62,7 +67,7 @@ fn bpm_estimation(buffer: &mut Buffer, audio_data: &Arc<Mutex<Data>>, config: &C
         )
         .unwrap();
 
-    let c2r = buffer.fft_planner.plan_fft_inverse(ONSET_SAMPLES);
+    let c2r = buffer.fft_planner.plan_fft_inverse(NOVELTY_SAMPLES);
     let mut input = buffer
         .onset_output
         .iter()
@@ -86,7 +91,7 @@ fn bpm_estimation(buffer: &mut Buffer, audio_data: &Arc<Mutex<Data>>, config: &C
             let bpm = 60.0 / t;
             (bpm, a)
         })
-        .filter(|(bpm, _)| *bpm < 180.0 && *bpm > 60.0)
+        .filter(|(bpm, _)| *bpm < MAX_BPM && *bpm > MIN_BPM)
         .collect_vec() // (bpm, amplitude) vec
         // take all local minima
         .windows(3)
@@ -98,21 +103,21 @@ fn bpm_estimation(buffer: &mut Buffer, audio_data: &Arc<Mutex<Data>>, config: &C
         .take(5)
         .collect_vec();
 
-    let bpm = output
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, a)| {
-            let t = i as f32 * 256.0 / config.get_sampling_frequency();
-            let bpm = 60.0 / t;
-            (bpm, a)
-        })
-        .filter(|(bpm, _)| *bpm < 180.0 && *bpm > 60.0)
-        .max_by(|(_, a1), (_, a2)| a1.total_cmp(a2))
-        .unwrap()
-        .0;
+    // let bpm = output
+    //     .iter()
+    //     .enumerate()
+    //     .skip(1)
+    //     .map(|(i, a)| {
+    //         let t = i as f32 * 256.0 / config.get_sampling_frequency();
+    //         let bpm = 60.0 / t;
+    //         (bpm, a)
+    //     })
+    //     .filter(|(bpm, _)| *bpm < MAX_BPM && *bpm > MIN_BPM)
+    //     .max_by(|(_, a1), (_, a2)| a1.total_cmp(a2))
+    //     .unwrap()
+    //     .0;
 
-    audio_data.bpm = Some(bpm);
+    audio_data.bpm = Some(audio_data.bpms[0]);
 }
 
 fn handle_input(
@@ -160,14 +165,73 @@ fn handle_input(
                 })
                 .sum();
 
-            buffer.onset_envelope.push_back(sf);
+            buffer.novelty_fn.push_back(sf);
 
-            if buffer.onset_envelope.len() == ONSET_SAMPLES {
+            if buffer.novelty_fn.len() == NOVELTY_SAMPLES {
                 bpm_estimation(buffer, audio_data, config);
             }
+
+            // beat_tracking(&buffer.novelty_fn, approx_bpm);
 
             let mut audio_data = audio_data.lock().unwrap();
             audio_data.spectral_flux = sf / 10.0;
         }
     }
+}
+
+fn compute_penalty(n: usize, beat_ref: usize, factor: f32) -> Vec<f32> {
+    (1..n)
+        .map(|i| -(i as f32 / beat_ref as f32).log2().powi(2) * factor)
+        .collect()
+}
+
+fn beat_tracking(novelty: &[f32], bpm: usize, factor: f32) -> Vec<usize> {
+    let n = novelty.len();
+    let penalty = compute_penalty(n, bpm, factor);
+    let mut scores = vec![0.0; n];
+    let mut previous_beats = vec![None; n];
+
+    scores[0] = novelty[0];
+
+    // dynamic programming algorithm
+    // https://www.audiolabs-erlangen.de/resources/MIR/FMP/C6/C6S3_BeatTracking.html
+    (1..n).for_each(|i| {
+        // compute best score for a beat at i
+        let (best_idx, best_score) = (0..i)
+            .map(|j| (j, scores[j] + penalty[i - j - 1]))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+
+        if best_score <= 0.0 {
+            // first beat of sequence
+            scores[i] = novelty[i];
+            previous_beats[i] = None;
+        } else {
+            scores[i] = novelty[i] + best_score;
+            previous_beats[i] = Some(best_idx);
+        }
+    });
+
+    // backtracking
+    let first_beat = scores
+        .iter()
+        .position_max_by(|a, b| a.total_cmp(b))
+        .unwrap();
+
+    let mut beat_sequence = vec![first_beat];
+    let mut current_beat = first_beat;
+
+    while previous_beats[current_beat].is_some() {
+        current_beat = previous_beats[current_beat].unwrap();
+        beat_sequence.push(current_beat);
+    }
+
+    beat_sequence.into_iter().rev().collect()
+}
+
+#[test]
+fn simple_beat_tracking() {
+    let novelty = [0.1, 0.0, 1.0, 0.0, 1.0, 0.8, 0.0, 0.2, 0.4, 1.0, 0.0];
+    let beat_sequence = beat_tracking(&novelty, 3, 1.0);
+    assert_eq!(&beat_sequence, &[2, 5, 9]);
 }

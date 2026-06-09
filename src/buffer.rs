@@ -3,8 +3,8 @@ use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-pub const FFT_SIZE: usize = 1024;
-pub const ONSET_SAMPLES: usize = 2000;
+use crate::audio::FFT_SIZE;
+use crate::audio::NOVELTY_SAMPLES;
 
 pub struct Buffer {
     pub current_samples: CircularBuffer<FFT_SIZE, f32>,
@@ -24,7 +24,7 @@ pub struct Buffer {
     pub sample_rate: u32,
     pub new_samples_count: u32,
 
-    pub onset_envelope: CircularBuffer<ONSET_SAMPLES, f32>,
+    pub novelty_fn: CircularBuffer<NOVELTY_SAMPLES, f32>,
     pub bpm_r2c: Arc<dyn RealToComplex<f32>>,
     pub onset_input: Vec<f32>,
     pub onset_output: Vec<Complex<f32>>,
@@ -42,8 +42,8 @@ impl Buffer {
         let output = r2c.make_output_vec();
         let scratch = r2c.make_scratch_vec();
 
-        let bpm_r2c = fft_planner.plan_fft_forward(ONSET_SAMPLES);
-        let onset_envelope = CircularBuffer::new();
+        let bpm_r2c = fft_planner.plan_fft_forward(NOVELTY_SAMPLES);
+        let novelty_fn = CircularBuffer::new();
         let onset_input = bpm_r2c.make_input_vec();
         let onset_output = bpm_r2c.make_output_vec();
         let onset_scratch = bpm_r2c.make_scratch_vec();
@@ -75,7 +75,7 @@ impl Buffer {
             energy_var: 0.0,
             sample_rate,
             new_samples_count: 0,
-            onset_envelope,
+            novelty_fn,
             bpm_r2c,
             onset_input,
             onset_output,
