@@ -9,13 +9,17 @@ fn run() {
 
     loop {
         // Print the spectral flux, energy, and onset counter (overwriting previous output)
-        rt_sonic::print_audio_analysis_bars(
-            res.get_spectral_flux(),
-            res.get_energy(),
-            res.get_bpm(),
-        );
+        // rt_sonic::print_audio_analysis_bars(
+        //     res.get_spectral_flux(),
+        //     res.get_energy(),
+        //     res.get_bpm(),
+        // );
 
-        println!("plausible bpm values: {:?}", res.get_bpms());
+        // println!("plausible bpm values: {:?}", res.get_bpms());
+        // if res.get_beat() {
+        //     println!("beat");
+        // }
+        // println!("bpm values: {:?}", res.get_bpm_delta());
 
         sleep(Duration::from_millis(30));
     }

@@ -8,7 +8,6 @@ pub struct Config {
     spectral_flux_max_freq: f32,
     bpm_min_freq: f32,
     bpm_max_freq: f32,
-    bpm_window_duration: u32, //in seconds
     min_bpm: u32,
     max_bpm: u32,
     sampling_frequency: f32,
@@ -24,10 +23,9 @@ impl Default for Config {
             spectral_flux_max_freq: 20000.0,
             bpm_min_freq: 40.0,
             bpm_max_freq: 200.0,
-            bpm_window_duration: 15,
             min_bpm: 50,
             max_bpm: 200,
-            sampling_frequency: 44100.0,
+            sampling_frequency: 48000.0,
         }
     }
 }
@@ -68,11 +66,6 @@ impl Config {
     /// Get the window duration
     pub fn get_window_duration(&self) -> u32 {
         self.window_duration
-    }
-
-    /// Get the bpm window duration
-    pub fn get_bpm_window_duration(&self) -> u32 {
-        self.bpm_window_duration
     }
 
     /// Get the energy frequency range

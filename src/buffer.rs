@@ -1,6 +1,5 @@
 use circular_buffer::CircularBuffer;
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::audio::FFT_SIZE;
@@ -14,15 +13,7 @@ pub struct Buffer {
     pub window_fn: Vec<f32>,
     pub r2c: Arc<dyn RealToComplex<f32>>,
     pub count: u64,
-    pub stat_window_size: usize,
-    pub spectral_flux_window: VecDeque<f32>,
-    pub spectral_flux_mean: f32,
-    pub spectral_flux_var: f32,
-    pub energy_window: VecDeque<f32>,
-    pub energy_mean: f32,
-    pub energy_var: f32,
-    pub sample_rate: u32,
-    pub new_samples_count: u32,
+    pub new_samples_count: usize,
 
     pub novelty_fn: CircularBuffer<NOVELTY_SAMPLES, f32>,
     pub bpm_r2c: Arc<dyn RealToComplex<f32>>,
@@ -34,7 +25,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub fn new(sample_rate: u32, window_duration: u32) -> Self {
+    pub fn new() -> Self {
         let mut fft_planner = RealFftPlanner::<f32>::new();
         let r2c = fft_planner.plan_fft_forward(FFT_SIZE);
         let current_samples = CircularBuffer::new();
@@ -55,8 +46,6 @@ impl Buffer {
             })
             .collect();
 
-        let stat_window_size = sample_rate as usize * window_duration as usize / FFT_SIZE;
-
         Self {
             fft_planner,
             current_samples,
@@ -66,14 +55,6 @@ impl Buffer {
             r2c,
             count: 0,
             window_fn: hanning_window,
-            stat_window_size,
-            spectral_flux_window: VecDeque::new(),
-            spectral_flux_mean: 0.0,
-            spectral_flux_var: 0.0,
-            energy_window: VecDeque::new(),
-            energy_mean: 0.0,
-            energy_var: 0.0,
-            sample_rate,
             new_samples_count: 0,
             novelty_fn,
             bpm_r2c,
@@ -85,11 +66,5 @@ impl Buffer {
 
     pub fn reset(&mut self) {
         self.count = 0;
-        self.spectral_flux_window.clear();
-        self.spectral_flux_mean = 0.0;
-        self.spectral_flux_var = 0.0;
-        self.energy_window.clear();
-        self.energy_mean = 0.0;
-        self.energy_var = 0.0;
     }
 }

@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 pub struct Data {
     pub spectral_flux: f32,
     pub bpm_sf: f32,
-    pub energy: f32,
     pub bpm: Option<f32>,
     pub bpms: Vec<f32>,
+    pub beat: bool,
 }
 
 /// Main audio analysis structure
@@ -43,12 +43,6 @@ impl AudioAnalysis {
         data.bpm_sf
     }
 
-    /// Get the energy value
-    pub fn get_energy(&self) -> f32 {
-        let data = self.data.lock().unwrap();
-        data.energy
-    }
-
     /// Get the BPM value
     pub fn get_bpm(&self) -> Option<f32> {
         let data = self.data.lock().unwrap();
@@ -59,5 +53,11 @@ impl AudioAnalysis {
     pub fn get_bpms(&self) -> Vec<f32> {
         let data = self.data.lock().unwrap();
         data.bpms.clone()
+    }
+
+    /// Get the beat
+    pub fn get_beat(&self) -> bool {
+        let data = self.data.lock().unwrap();
+        data.beat
     }
 }
