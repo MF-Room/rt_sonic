@@ -8,12 +8,13 @@ pub struct Data {
     pub bpm_sf: f32,
     pub bpm: Option<f32>,
     pub bpms: Vec<f32>,
-    pub beat: bool,
+    pub ratio_to_next_beat: f32,
+    pub top_beat_sequences: Vec<(usize, f32)>,
 }
 
 /// Main audio analysis structure
 pub struct AudioAnalysis {
-    data: Arc<Mutex<Data>>,
+    pub data: Arc<Mutex<Data>>,
     _stream: cpal::platform::Stream,
 }
 
@@ -55,9 +56,9 @@ impl AudioAnalysis {
         data.bpms.clone()
     }
 
-    /// Get the beat
-    pub fn get_beat(&self) -> bool {
+    /// Get the ratio to next beat
+    pub fn get_ration_to_next_beat(&self) -> f32 {
         let data = self.data.lock().unwrap();
-        data.beat
+        data.ratio_to_next_beat
     }
 }
