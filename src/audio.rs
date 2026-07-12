@@ -4,7 +4,6 @@ use itertools::Itertools;
 use promptly::prompt_default;
 use realfft::num_complex::Complex32;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use std::vec;
 
 use crate::AudioAnalysis;
@@ -21,10 +20,8 @@ pub const SCORE_FACTOR: f32 = 100.0;
 pub const SOUND_SAMPLES_PER_NOVELTY_SAMPLE: usize = 256;
 
 // TODO:
-// - Stable bpm
-// - Work something out when it's a break
+// - Proper internal clock
 // - Use low frequencies for beat tracking, so that it catches kicks rather than hats. Maybe ponderation.
-// - Linear regression for beat anticipation
 // - Cleanup
 // - Check perf
 
@@ -68,7 +65,7 @@ pub fn init(
 
     stream.play()?;
 
-    Ok(crate::data::AudioAnalysis::new(audio_data_arc, stream))
+    Ok(AudioAnalysis::new(audio_data_arc, stream))
 }
 
 fn handle_input(
@@ -127,46 +124,29 @@ fn handle_input(
             beat_tracker.push_new_sample(sf);
 
             if beat_tracker.is_ready() {
-                {
-                    let time = Instant::now();
+                beat_tracker.find_probable_bpms(config);
+                beat_tracker.find_best_bpm(audio_data.lock().unwrap().approx_bpm.take());
 
-                    beat_tracker.bpm_estimation(config);
+                let bpm = beat_tracker.bpm.unwrap();
 
-                    // println!(
-                    //     "bpm estimation: {}ms",
-                    //     time.elapsed().as_micros() as f32 / 1000.0
-                    // );
-                }
+                // 60 / bpm -> beat delta in s
+                // SOUND_SAMPLES_PER_NOVELTY_SAMPLE / f -> novelty delta in s
+                let approx_bpm = ((60.0 / bpm)
+                    / (SOUND_SAMPLES_PER_NOVELTY_SAMPLE as f32 / config.get_sampling_frequency()))
+                    as usize;
 
-                {
-                    let time = Instant::now();
-                    let bpm = beat_tracker.bpm;
+                beat_tracker.update(approx_bpm);
+                let beats = beat_tracker.get_current_beat_sequence(audio_data.clone());
 
-                    // 60 / bpm -> beat delta in s
-                    // SOUND_SAMPLES_PER_NOVELTY_SAMPLE / f -> novelty delta in s
-                    let approx_bpm = ((60.0 / bpm)
-                        / (SOUND_SAMPLES_PER_NOVELTY_SAMPLE as f32
-                            / config.get_sampling_frequency()))
-                        as usize;
+                // compute time to next beat, convert to [0, 1] range
+                let ratio_to_next_beat = (beats.iter().rev().skip(1).next().unwrap()
+                    + 2 * approx_bpm
+                    - NOVELTY_SAMPLES) as f32
+                    / approx_bpm as f32;
 
-                    beat_tracker.update(approx_bpm);
-                    let beats = beat_tracker.get_current_beat_sequence(audio_data.clone());
-
-                    // compute time to next beat, convert to [0, 1] range
-                    let ratio_to_next_beat = (beats.iter().rev().skip(1).next().unwrap()
-                        + 2 * approx_bpm
-                        - NOVELTY_SAMPLES) as f32
-                        / approx_bpm as f32;
-
-                    let mut audio_data = audio_data.lock().unwrap();
-                    audio_data.ratio_to_next_beat = ratio_to_next_beat;
-                    audio_data.bpm = Some(bpm);
-
-                    // println!(
-                    //     "beat tracking: {}ms",
-                    //     time.elapsed().as_micros() as f32 / 1000.0
-                    // );
-                }
+                let mut audio_data = audio_data.lock().unwrap();
+                audio_data.ratio_to_next_beat = ratio_to_next_beat;
+                audio_data.bpm = Some(bpm);
             }
 
             let mut audio_data = audio_data.lock().unwrap();
@@ -188,7 +168,7 @@ pub struct BeatTracker<const N: usize> {
     novelty: CircularBuffer<N, f32>,
     current_bpm: usize,
     bpms: Vec<f32>,
-    bpm: f32,
+    bpm: Option<f32>,
     buffer: Buffer,
 }
 
@@ -200,7 +180,7 @@ impl<const N: usize> BeatTracker<N> {
             factor: score_factor,
             novelty: CircularBuffer::new(),
             current_bpm: 0,
-            bpm: 0.0,
+            bpm: None,
             bpms: vec![],
             buffer: Buffer::new(),
         }
@@ -340,7 +320,7 @@ impl<const N: usize> BeatTracker<N> {
     }
 
     // todo: make this more readable
-    fn bpm_estimation(&mut self, config: &Config) {
+    fn find_probable_bpms(&mut self, config: &Config) {
         self.buffer.onset_input = self.novelty.iter().copied().collect();
         self.buffer
             .bpm_r2c
@@ -386,10 +366,32 @@ impl<const N: usize> BeatTracker<N> {
             .map(|(bpm, _)| bpm)
             .take(5)
             .collect_vec();
+    }
 
-        if !self.bpms.is_empty() {
-            self.bpm = self.bpms[0];
+    fn find_best_bpm(&mut self, external_bpm_estimation: Option<f32>) {
+        let bpm_estimation = external_bpm_estimation.or(self.bpm);
+
+        // If we have a bpm estimation, take the closest bpm within a 15 bpm range
+        if let Some(bpm_estimation_inner) = bpm_estimation {
+            let (best_bpm, distance) = self
+                .bpms
+                .iter()
+                .map(|&bpm| (bpm, (bpm - bpm_estimation_inner).abs()))
+                .sorted_by(|(_, v1), (_, v2)| v1.total_cmp(v2))
+                .next()
+                .unwrap();
+
+            if distance < 10.0 {
+                self.bpm = Some(best_bpm);
+            } else {
+                self.bpm = bpm_estimation;
+            }
+
+            return;
         }
+
+        // Otherwise, take the best bpm
+        self.bpm = Some(*self.bpms.first().unwrap());
     }
 }
 

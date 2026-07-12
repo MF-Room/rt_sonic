@@ -10,6 +10,8 @@ itertools = "0.14.0"
 promptly = "0.3.1"
 realfft = "3.5.0"
 thiserror = "2.0.17"
+crossterm = "0.29.0"
+ratatui = "0.30.2"
 
 [profile.release]
 lto = true

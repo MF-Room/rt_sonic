@@ -1,58 +1,71 @@
-use std::io::{Write, stdout};
+use ratatui::{
+    prelude::*,
+    widgets::{Block, Borders, Gauge, Paragraph},
+};
 
-pub fn print_audio_analysis_bars(
-    spectral_flux: f32,
-    beat: f32,
-    bpm: Option<f32>,
-    debug_string: &str,
-) {
-    // Clear three lines by moving to the beginning and clearing three times
-    // First clear the current line (BPM line)
-    let _ = write!(stdout(), "\r\x1B[K");
-    // Move up and clear the time to next beat
-    let _ = write!(stdout(), "\x1B[1A\r\x1B[K");
-    // Move up and clear the spectral flux line
-    let _ = write!(stdout(), "\x1B[1A\r\x1B[K");
-    // debug line
-    let _ = write!(stdout(), "\x1B[1A\r\x1B[K");
+pub struct DisplayState {
+    pub spectral_flux: f32,
+    pub beat: f32,
+    pub bpm: Option<f32>,
+    pub debug: String,
 
-    // Print spectral flux on first line with fixed width padding
-    let _ = write!(stdout(), "SF: \t{:6.2} |", spectral_flux);
-    print_value_bar_no_label(spectral_flux, 0.0, 10.0);
-    let _ = write!(stdout(), "\n");
-
-    // Print energy on second line with fixed width padding
-    let _ = write!(stdout(), "Beat: \t{:6.2} |", beat);
-    print_value_bar_no_label(beat, 0.0, 1.0);
-    let _ = write!(stdout(), "\n");
-
-    // Print BPM on third line
-    if let Some(bpm_value) = bpm {
-        let _ = write!(stdout(), "BPM: {:6.1}", bpm_value);
-    } else {
-        let _ = write!(stdout(), "BPM: {:6}", "N/A");
-    }
-
-    let _ = write!(stdout(), "{}", debug_string);
-    let _ = stdout().flush();
+    pub bpm_input: String,
 }
 
-pub fn print_value_bar_no_label(value: f32, min: f32, max: f32) {
-    // Scale the value to be between min and max for display
-    // Use a longer bar width of 50 characters for better visibility
-    const BAR_WIDTH: usize = 50;
+pub fn draw(frame: &mut Frame, state: &DisplayState) {
+    let layout = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Min(1),
+    ]);
 
-    // Clamp the value to the range [min, max]
-    let clamped_value = value.clamp(min, max);
+    let areas = layout.split(frame.area());
 
-    // Calculate bar length for the full range
-    // This gives us a center point at 0.0
-    let bar_length = ((clamped_value - min) * BAR_WIDTH as f32 / (max - min)).round() as usize;
+    let sf = (state.spectral_flux / 10.0).clamp(0.0, 1.0);
 
-    // Create the bar string with center at 0.0
-    let bar = "=".repeat(bar_length);
-    let padding = " ".repeat(BAR_WIDTH - bar_length);
+    frame.render_widget(
+        Gauge::default()
+            .block(
+                Block::default()
+                    .title("Spectral Flux")
+                    .borders(Borders::ALL),
+            )
+            .ratio(sf as f64)
+            .label(format!("{:.2}", state.spectral_flux)),
+        areas[0],
+    );
 
-    // Print just the bar part (no label)
-    let _ = write!(stdout(), "{}{}|", bar, padding);
+    frame.render_widget(
+        Gauge::default()
+            .block(Block::default().title("Beat").borders(Borders::ALL))
+            .ratio(state.beat.clamp(0.0, 1.0) as f64)
+            .label(format!("{:.2}", state.beat)),
+        areas[1],
+    );
+
+    frame.render_widget(
+        Paragraph::new(match state.bpm {
+            Some(v) => format!("Detected BPM: {:.1}", v),
+            None => "Detected BPM: N/A".to_string(),
+        })
+        .block(Block::default().title("BPM").borders(Borders::ALL)),
+        areas[2],
+    );
+
+    frame.render_widget(
+        Paragraph::new(state.bpm_input.as_str()).block(
+            Block::default()
+                .title("Approximate BPM (type + Enter)")
+                .borders(Borders::ALL),
+        ),
+        areas[3],
+    );
+
+    frame.render_widget(
+        Paragraph::new(state.debug.as_str())
+            .block(Block::default().title("Debug").borders(Borders::ALL)),
+        areas[4],
+    );
 }
