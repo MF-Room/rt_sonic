@@ -2,8 +2,8 @@ use circular_buffer::CircularBuffer;
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 use std::sync::Arc;
 
-use crate::audio::FFT_SIZE;
-use crate::audio::NOVELTY_SAMPLES;
+use crate::FFT_SIZE;
+use crate::NOVELTY_SAMPLES;
 
 pub struct Buffer {
     pub current_samples: CircularBuffer<FFT_SIZE, f32>,

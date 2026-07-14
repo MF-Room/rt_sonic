@@ -6,7 +6,7 @@ pub struct Data {
     pub spectral_flux: f32,
     pub bpm: Option<f32>,
     pub bpms: Vec<f32>,
-    pub ratio_to_next_beat: f32,
+    pub phase: f32,
     pub top_beat_sequences: Vec<(usize, f32)>,
     pub approx_bpm: Option<f32>,
 }
@@ -50,9 +50,9 @@ impl AudioAnalysis {
     // }
 
     /// Get the ratio to next beat
-    pub fn get_ratio_to_next_beat(&self) -> f32 {
+    pub fn get_phase(&self) -> f32 {
         let data = self.data.lock().unwrap();
-        data.ratio_to_next_beat
+        data.phase
     }
 
     pub fn set_approximate_bpm_value(&mut self, approx_bpm: f32) {

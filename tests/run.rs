@@ -1,7 +1,4 @@
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use std::{io, time::Duration};
 
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -43,7 +40,7 @@ fn run() -> io::Result<()> {
 
     loop {
         state.spectral_flux = handle.get_spectral_flux();
-        state.beat = handle.get_ratio_to_next_beat();
+        state.beat = handle.get_phase();
         state.bpm = handle.get_bpm();
         state.debug = format!("{:?}", handle.get_data().lock().unwrap().top_beat_sequences);
 
