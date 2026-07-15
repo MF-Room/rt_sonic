@@ -67,15 +67,16 @@ fn handle_input(
         beat_tracker.buffer.current_samples.push_back(sample);
         beat_tracker.buffer.new_samples_count += 1;
 
-        // advance clock
-        if let Some(clock) = beat_tracker.clock.as_mut() {
-            let dt = 1.0 / config.get_sampling_frequency();
-            clock.advance(dt);
-        }
-
         if beat_tracker.buffer.current_samples.len() >= FFT_SIZE
             && beat_tracker.buffer.new_samples_count >= SOUND_SAMPLES_PER_NOVELTY_SAMPLE
         {
+            // advance clock
+            if let Some(clock) = beat_tracker.clock.as_mut() {
+                let dt =
+                    beat_tracker.buffer.new_samples_count as f32 / config.get_sampling_frequency();
+                clock.advance(dt);
+            }
+
             beat_tracker.buffer.new_samples_count = 0;
 
             let prev_fft = beat_tracker.buffer.output.clone();
@@ -126,9 +127,10 @@ fn handle_input(
                         as usize;
 
                     beat_tracker.update(approx_bpm);
+                    beat_tracker.previous_bpm_meaures.push_back(bpm);
 
                     let phase = beat_tracker.compute_phase(config);
-
+                    let bpms_std = beat_tracker.previous_bpms_std();
                     match beat_tracker.clock.as_mut() {
                         None => beat_tracker.clock = Some(Clock::new(bpm, phase)),
                         Some(clock) => clock.update(bpm, phase, 0.001, 0.0001),
@@ -140,6 +142,7 @@ fn handle_input(
                 let clock = beat_tracker.clock.as_ref().unwrap();
                 audio_data.phase = clock.get_phase();
                 audio_data.bpm = Some(clock.get_bpm());
+                audio_data.onset_count = clock.get_onset_count();
 
                 if let Some(external_bpm) = audio_data.approx_bpm.take() {
                     beat_tracker

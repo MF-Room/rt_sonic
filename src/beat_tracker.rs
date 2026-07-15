@@ -18,21 +18,31 @@ pub struct Clock {
     bpm: f32,
     // phase is within [0,1]
     phase: f32,
+    onset_count: u64,
 }
 
 impl Clock {
     pub fn new(bpm: f32, phase: f32) -> Self {
-        Clock { bpm, phase }
+        Clock {
+            bpm,
+            phase,
+            onset_count: 0,
+        }
     }
     pub fn advance(&mut self, dt: f32) {
         let frequency = self.bpm / 60.0;
-        self.phase = (self.phase + dt * frequency).fract();
+        let (onset_increment, new_phase) = (self.phase + dt * frequency).div_rem_euclid(&1.0);
+        self.phase = new_phase;
+        self.onset_count += onset_increment as u64;
     }
     pub fn get_phase(&self) -> f32 {
-        self.phase
+        self.phase as f32
     }
     pub fn get_bpm(&self) -> f32 {
         self.bpm
+    }
+    pub fn get_onset_count(&self) -> u64 {
+        self.onset_count
     }
     pub fn update(&mut self, bpm: f32, phase: f32, kbpm: f32, kphase: f32) {
         self.bpm += kbpm * (bpm - self.bpm);
@@ -51,6 +61,7 @@ pub struct BeatTracker<const N: usize> {
     factor: f32,
     novelty: CircularBuffer<N, f32>,
     pub buffer: Buffer,
+    pub previous_bpm_meaures: CircularBuffer<100, f32>,
 }
 
 impl<const N: usize> BeatTracker<N> {
@@ -63,6 +74,7 @@ impl<const N: usize> BeatTracker<N> {
             factor: score_factor,
             novelty: CircularBuffer::new(),
             buffer: Buffer::new(),
+            previous_bpm_meaures: CircularBuffer::new(),
         }
     }
 
@@ -188,7 +200,7 @@ impl<const N: usize> BeatTracker<N> {
         beat_sequence.into_iter().rev().collect()
     }
 
-    fn find_probable_bpms(&mut self, config: &Config) -> Vec<f32> {
+    fn find_probable_bpms(&mut self, config: &Config, best_n: usize) -> Vec<f32> {
         self.buffer.onset_input = self.novelty.iter().copied().collect();
         self.buffer
             .bpm_r2c
@@ -232,18 +244,19 @@ impl<const N: usize> BeatTracker<N> {
             .sorted_by(|(_, a1), (_, a2)| a1.total_cmp(a2))
             .rev()
             .map(|(bpm, _)| bpm)
-            .take(3)
+            .take(best_n)
             .collect()
     }
 
     pub fn find_best_bpm(&mut self, config: &Config) -> Option<f32> {
-        let probable_bpms = self.find_probable_bpms(config);
+        // find best 3 bpms
+        let probable_bpms = self.find_probable_bpms(config, 3);
         match self.clock.as_ref() {
             None => Some(*probable_bpms.first().unwrap()),
             Some(clock) => {
                 let current_bpm = clock.get_bpm();
 
-                // If we have a bpm estimation, take the closest bpm within a 10% bpm range
+                // If we have a bpm estimation, take the closest bpm
                 let (best_bpm, distance) = probable_bpms
                     .into_iter()
                     .map(|bpm| (bpm, (bpm - current_bpm).abs()))
@@ -291,6 +304,16 @@ impl<const N: usize> BeatTracker<N> {
             / beat_sequence.len() as f32;
 
         if phase < 0.0 { phase + 1.0 } else { phase }
+    }
+
+    pub fn previous_bpms_std(&self) -> f32 {
+        let mean =
+            self.previous_bpm_meaures.iter().sum::<f32>() / self.previous_bpm_meaures.len() as f32;
+        self.previous_bpm_meaures
+            .iter()
+            .map(|&b| (b - mean).powi(2))
+            .sum::<f32>()
+            .sqrt()
     }
 }
 

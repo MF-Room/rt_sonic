@@ -14,7 +14,7 @@ use rt_sonic::{DisplayState, draw};
 
 #[test]
 fn run() -> io::Result<()> {
-    let config = Config::default().with_energy_frequency_range(20.0, 200.0);
+    let config = Config::default();
 
     let mut handle = init(config, None).unwrap();
 
@@ -40,9 +40,8 @@ fn run() -> io::Result<()> {
 
     loop {
         state.spectral_flux = handle.get_spectral_flux();
-        state.beat = handle.get_phase();
+        state.beat = handle.get_phase().fract();
         state.bpm = handle.get_bpm();
-        state.debug = format!("{:?}", handle.get_data().lock().unwrap().top_beat_sequences);
 
         terminal.draw(|f| draw(f, &state))?;
 

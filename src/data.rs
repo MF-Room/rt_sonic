@@ -5,9 +5,8 @@ use std::sync::{Arc, Mutex};
 pub struct Data {
     pub spectral_flux: f32,
     pub bpm: Option<f32>,
-    pub bpms: Vec<f32>,
     pub phase: f32,
-    pub top_beat_sequences: Vec<(usize, f32)>,
+    pub onset_count: u64,
     pub approx_bpm: Option<f32>,
 }
 
@@ -58,5 +57,10 @@ impl AudioAnalysis {
     pub fn set_approximate_bpm_value(&mut self, approx_bpm: f32) {
         let mut data = self.data.lock().unwrap();
         data.approx_bpm = Some(approx_bpm);
+    }
+
+    pub fn get_onset_count(&self) -> u64 {
+        let data = self.data.lock().unwrap();
+        data.onset_count
     }
 }
