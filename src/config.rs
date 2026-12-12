@@ -1,109 +1,61 @@
-/// Configuration for audio analysis
+/// Settings of the analysis.
 #[derive(Debug, Clone)]
 pub struct Config {
-    fft_size: usize,
-    window_duration: u32, //in seconds
-    energy_min_freq: f32,
-    energy_max_freq: f32,
     spectral_flux_min_freq: f32,
     spectral_flux_max_freq: f32,
-    bpm_min_freq: f32,
-    bpm_max_freq: f32,
-    bpm_window_duration: u32, //in seconds
-    min_bpm: u32,
-    max_bpm: u32,
+    min_bpm: f32,
+    max_bpm: f32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            fft_size: 2048, //TODO: look if there is not a way to automatize the selection of this,
-            //maybe based on the sampling rate, in order to get the smallest
-            //frequency
-            window_duration: 10,
-            energy_min_freq: 20.0,
-            energy_max_freq: 20000.0,
             spectral_flux_min_freq: 20.0,
             spectral_flux_max_freq: 20000.0,
-            bpm_min_freq: 40.0,
-            bpm_max_freq: 200.0,
-            bpm_window_duration: 15,
-            min_bpm: 50,
-            max_bpm: 200,
+            min_bpm: 50.0,
+            max_bpm: 200.0,
         }
     }
 }
 
 impl Config {
-    /// Create a new Config with default values
+    /// Creates a config with the default values: spectral flux over 20 Hz–20 kHz, tempo within
+    /// 50–200 BPM.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the FFT size
-    pub fn with_fft_size(mut self, size: usize) -> Self {
-        self.fft_size = size;
-        self
-    }
-
-    /// Set the window duration in seconds
-    pub fn with_window_duration(mut self, duration: u32) -> Self {
-        self.window_duration = duration;
-        self
-    }
-
-    /// Set the energy frequency range
-    pub fn with_energy_frequency_range(mut self, min_freq: f32, max_freq: f32) -> Self {
-        self.energy_min_freq = min_freq;
-        self.energy_max_freq = max_freq;
-        self
-    }
-
-    /// Set the spectral flux frequency range
+    /// Sets the frequency range, in Hz, whose onsets are tracked (min excluded, max included).
+    ///
+    /// # Panics
+    ///
+    /// If `min_freq` is not below `max_freq`.
     pub fn with_spectral_flux_frequency_range(mut self, min_freq: f32, max_freq: f32) -> Self {
+        assert!(min_freq < max_freq, "empty spectral flux frequency range");
         self.spectral_flux_min_freq = min_freq;
         self.spectral_flux_max_freq = max_freq;
         self
     }
 
-    /// Set the onset BPM frequency range
-    pub fn with_bpm_frequency_range(mut self, min_freq: f32, max_freq: f32) -> Self {
-        self.bpm_min_freq = min_freq;
-        self.bpm_max_freq = max_freq;
+    /// Sets the range of tempos, in BPM, that can be detected (both excluded).
+    ///
+    /// # Panics
+    ///
+    /// If `min_bpm` is not positive or not below `max_bpm`.
+    pub fn with_bpm_range(mut self, min_bpm: f32, max_bpm: f32) -> Self {
+        assert!(0.0 < min_bpm && min_bpm < max_bpm, "invalid BPM range");
+        self.min_bpm = min_bpm;
+        self.max_bpm = max_bpm;
         self
     }
 
-    /// Get the FFT size
-    pub fn get_fft_size(&self) -> usize {
-        self.fft_size
-    }
-
-    /// Get the window duration
-    pub fn get_window_duration(&self) -> u32 {
-        self.window_duration
-    }
-
-    /// Get the bpm window duration
-    pub fn get_bpm_window_duration(&self) -> u32 {
-        self.bpm_window_duration
-    }
-
-    /// Get the energy frequency range
-    pub fn get_energy_frequency_range(&self) -> (f32, f32) {
-        (self.energy_min_freq, self.energy_max_freq)
-    }
-
-    /// Get the spectral flux frequency range
+    /// Frequency range, in Hz, whose onsets are tracked.
     pub fn get_spectral_flux_frequency_range(&self) -> (f32, f32) {
         (self.spectral_flux_min_freq, self.spectral_flux_max_freq)
     }
 
-    /// Get the BPM frequency range
-    pub fn get_bpm_frequency_range(&self) -> (f32, f32) {
-        (self.bpm_min_freq, self.bpm_max_freq)
-    }
-
-    pub fn get_bpm_range(&self) -> (u32, u32) {
+    /// Range of tempos, in BPM, that can be detected.
+    pub fn get_bpm_range(&self) -> (f32, f32) {
         (self.min_bpm, self.max_bpm)
     }
 }
