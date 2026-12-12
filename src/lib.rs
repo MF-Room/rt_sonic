@@ -7,15 +7,19 @@
 //!
 //! Every hop of 256 samples (5.8 ms at 44.1 kHz):
 //! 1. the spectral flux of the last 1024 samples measures how much new sound just started;
-//! 2. the autocorrelation of the last ~11.6 s of spectral flux gives the tempo;
-//! 3. a dynamic program finds the beats in that window at this tempo, which gives the phase;
-//! 4. a beat clock follows both measurements smoothly, so that it keeps running through breaks.
+//! 2. the autocorrelation of the last ~11.6 s of spectral flux, the latest seconds weighing most,
+//!    gives the candidate tempos: the one closest to the beat clock's is followed, another one
+//!    takes over when its peak stays clearly higher for a second;
+//! 3. a dynamic program finds the beats in that window at this tempo, and a line through the
+//!    latest 6 of them gives the current tempo and phase;
+//! 4. a beat clock follows them smoothly, so that it keeps running through breaks.
 
 // TODO:
 // - Confidence value.
-// - State machine LOCK/SEARCH/HOLD: today a tempo change of more than 10 % is never followed.
-// - Weigh low frequencies, so that the beats follow the kicks rather than the hats (the spectral
-//   flux frequency range of `Config` can already restrict it).
+// - Octave errors: the clock never switches to double or half its tempo, and a clap on 2 and 4
+//   that weighs more than the kick in the spectral flux makes it lock on half the tempo.
+// - Weigh low frequencies, so that the beats follow the kicks rather than the hats and claps (the
+//   spectral flux frequency range of `Config` can already restrict it, e.g. to 20-150 Hz).
 
 mod analyzer;
 mod audio;

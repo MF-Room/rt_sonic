@@ -1,4 +1,3 @@
-use std::f32::consts::TAU;
 use std::iter::successors;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -18,14 +17,19 @@ const ACF_SIZE: usize = 4096;
 const CANDIDATES: usize = 3;
 /// Binomial kernel the autocorrelation is smoothed with before its peaks are searched.
 const SMOOTHING: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
-/// Once the clock runs, measured tempos further than this (relative) from its tempo are ignored.
+/// Tempos closer than this (relative) are the same tempo moving: the clock follows them.
 const BPM_TOLERANCE: f32 = 0.1;
-/// Most recent tracked beats from which the phase is measured.
-const PHASE_BEATS: usize = 8;
+/// A tempo candidate takes over from the followed one once its peak is this many times higher...
+const SWITCH_RATIO: f32 = 1.25;
+/// ...for this long, in seconds.
+const SWITCH_TIME: f32 = 1.0;
+/// Most recent tracked beats from which the tempo and phase are measured: fewer react faster to a
+/// tempo change, more jitter less.
+const RECENT_BEATS: usize = 6;
 /// Share of the tempo error the clock corrects at each hop.
-const K_BPM: f32 = 0.001;
+const K_BPM: f32 = 0.01;
 /// Share of the phase error the clock corrects at each hop.
-const K_PHASE: f32 = 0.01;
+const K_PHASE: f32 = 0.02;
 /// Delay, in hops, between an onset and the peak of its spectral flux: the flux of a new sound
 /// grows fastest when the sound fills half of the FFT frame.
 const ONSET_DELAY: f32 = FFT_SIZE as f32 / 2.0 / HOP_SIZE as f32;
@@ -107,7 +111,30 @@ pub(crate) struct BeatTracker {
     penalty: Vec<f32>,
     scores: Vec<f32>,
     previous: Vec<Option<usize>>,
+    /// Tempo stronger than the followed one, and for how long it has been, in seconds.
+    challenger: Option<(f32, f32)>,
     clock: Option<Clock>,
+}
+
+/// A tempo found in the autocorrelation, with the height of its peak.
+#[derive(Clone, Copy, Debug, Default)]
+struct Candidate {
+    bpm: f32,
+    strength: f32,
+}
+
+/// Whether two tempos (or periods) are the same one moving, within `BPM_TOLERANCE`.
+fn same_tempo(a: f32, b: f32) -> bool {
+    (a / b - 1.0).abs() < BPM_TOLERANCE
+}
+
+/// Whether the strongest candidate challenges the one the clock follows (if any): its peak is
+/// `SWITCH_RATIO` times higher, and it is not at double or half the clock's tempo (hats or kicks
+/// alone would make the clock flip between them).
+fn challenges(strongest: Candidate, followed: Option<Candidate>, clock_bpm: f32) -> bool {
+    let octave =
+        same_tempo(strongest.bpm, 2.0 * clock_bpm) || same_tempo(strongest.bpm, 0.5 * clock_bpm);
+    !octave && followed.is_none_or(|followed| strongest.strength > SWITCH_RATIO * followed.strength)
 }
 
 impl BeatTracker {
@@ -141,6 +168,7 @@ impl BeatTracker {
             penalty: Vec::with_capacity(2 * NOVELTY_SAMPLES),
             scores: vec![0.0; NOVELTY_SAMPLES],
             previous: vec![None; NOVELTY_SAMPLES],
+            challenger: None,
             clock: None,
         }
     }
@@ -152,6 +180,7 @@ impl BeatTracker {
 
     /// Sets the tempo of the beat clock, starting it if needed.
     pub(crate) fn set_bpm(&mut self, bpm: f32) {
+        self.challenger = None;
         match &mut self.clock {
             Some(clock) => clock.bpm = bpm,
             None => self.clock = Some(Clock::new(bpm, 0.0)),
@@ -169,11 +198,11 @@ impl BeatTracker {
             return;
         }
 
-        let Some(bpm) = self.measure_tempo() else {
+        let Some(window_bpm) = self.choose_tempo(dt) else {
             return;
         };
-        let period = 60.0 / (bpm * self.hop_duration);
-        let Some(phase) = self.measure_phase(period) else {
+        let period = 60.0 / (window_bpm * self.hop_duration);
+        let Some((bpm, phase)) = self.measure_beats(period) else {
             return;
         };
         match &mut self.clock {
@@ -182,29 +211,53 @@ impl BeatTracker {
         }
     }
 
-    /// Tempo of the window: the strongest candidate, or once the clock runs, the candidate closest
-    /// to its tempo if within `BPM_TOLERANCE`.
-    fn measure_tempo(&mut self) -> Option<f32> {
+    /// Tempo of the window, `dt` seconds after the previous call: the strongest candidate at
+    /// first, then the one the clock follows (within `BPM_TOLERANCE` of its tempo). A candidate
+    /// that [`challenges`] it for `SWITCH_TIME` takes over, and the clock jumps to its tempo.
+    fn choose_tempo(&mut self, dt: f32) -> Option<f32> {
         let candidates = self.tempo_candidates();
-        match &self.clock {
-            None => candidates.into_iter().next(),
-            Some(clock) => {
-                let distance = |bpm: f32| (bpm - clock.bpm).abs();
-                candidates
-                    .into_iter()
-                    .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
-                    .filter(|&bpm| distance(bpm) < BPM_TOLERANCE * clock.bpm)
-            }
+        let strongest = candidates.clone().next()?;
+        let Some(clock) = &mut self.clock else {
+            return Some(strongest.bpm);
+        };
+
+        let distance = |c: &Candidate| (c.bpm - clock.bpm).abs();
+        let followed = candidates
+            .filter(|c| same_tempo(c.bpm, clock.bpm))
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        if !challenges(strongest, followed, clock.bpm) {
+            self.challenger = None;
+            return followed.map(|c| c.bpm);
         }
+
+        let held = match self.challenger {
+            Some((bpm, held)) if same_tempo(bpm, strongest.bpm) => held + dt,
+            _ => dt,
+        };
+        if held < SWITCH_TIME {
+            self.challenger = Some((strongest.bpm, held));
+            return followed.map(|c| c.bpm);
+        }
+        self.challenger = None;
+        clock.bpm = strongest.bpm;
+        Some(strongest.bpm)
     }
 
-    /// Tempos of the highest autocorrelation peaks of the novelty in the tempo range, strongest
-    /// first; none in silence.
-    fn tempo_candidates(&mut self) -> impl IntoIterator<Item = f32> + use<> {
+    /// The highest autocorrelation peaks of the novelty in the tempo range, strongest first; none
+    /// in silence. Recent hops weigh more, so that a new tempo shows before it fills the window.
+    fn tempo_candidates(&mut self) -> impl Iterator<Item = Candidate> + Clone + use<> {
         let n = self.novelty.len();
         let mean = self.novelty.iter().sum::<f32>() / n as f32;
-        for (x, &v) in self.acf_input.iter_mut().zip(self.novelty.iter()) {
-            *x = v - mean;
+        for (i, (x, &v)) in self
+            .acf_input
+            .iter_mut()
+            .zip(self.novelty.iter())
+            .enumerate()
+        {
+            // from 0 for the oldest hop to 1 for the newest: in the autocorrelation, which
+            // multiplies two hops, the newest eighth of the window weighs as much as the rest
+            let weight = ((i + 1) as f32 / n as f32).powi(2);
+            *x = (v - mean) * weight;
         }
         // the FFT uses its input as scratch space: the zero padding is rewritten every time
         self.acf_input[n..].fill(0.0);
@@ -235,8 +288,8 @@ impl BeatTracker {
                 .sum()
         };
 
-        // (bpm, strength), strongest first; a strength of 0 marks an empty slot
-        let mut best = [(0.0, 0.0); CANDIDATES];
+        // strongest first; a strength of 0 marks an empty slot
+        let mut best = [Candidate::default(); CANDIDATES];
         for lag in self.lags.clone() {
             let (left, peak, right) = (smoothed(lag - 1), smoothed(lag), smoothed(lag + 1));
             if !(peak > left && peak > right && peak > 0.0) {
@@ -246,19 +299,18 @@ impl BeatTracker {
             let offset = 0.5 * (left - right) / (left - 2.0 * peak + right);
             let strength = peak - 0.25 * (left - right) * offset;
             let bpm = 60.0 / ((lag as f32 + offset) * self.hop_duration);
-            if bpm > self.min_bpm && bpm < self.max_bpm && strength > best[CANDIDATES - 1].1 {
-                best[CANDIDATES - 1] = (bpm, strength);
-                best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            if bpm > self.min_bpm && bpm < self.max_bpm && strength > best[CANDIDATES - 1].strength
+            {
+                best[CANDIDATES - 1] = Candidate { bpm, strength };
+                best.sort_unstable_by(|a, b| b.strength.total_cmp(&a.strength));
             }
         }
-        best.into_iter()
-            .filter(|&(_, strength)| strength > 0.0)
-            .map(|(bpm, _)| bpm)
+        best.into_iter().filter(|c| c.strength > 0.0)
     }
 
-    /// Phase now (at the end of the window) of the beats tracked at `period` hops per beat; `None`
-    /// in silence.
-    fn measure_phase(&mut self, period: f32) -> Option<f32> {
+    /// Tempo and phase now (at the end of the window) of the latest beats, tracked at about
+    /// `period` hops per beat; `None` in silence, or if they are not about `period` apart.
+    fn measure_beats(&mut self, period: f32) -> Option<(f32, f32)> {
         let max = self.novelty.iter().copied().fold(0.0, f32::max);
         if max <= 0.0 {
             return None;
@@ -274,19 +326,37 @@ impl BeatTracker {
             &mut self.scores,
             &mut self.previous,
         );
+        let latest = successors(Some(last), |&beat| self.previous[beat]).take(RECENT_BEATS);
+        let (beat_period, last_beat) = fit_beats(latest.map(|beat| beat as f32))
+            .filter(|&(fitted, _)| same_tempo(fitted, period))?;
 
-        // each recent beat tells where the beat clock should be now; their circular mean is the phase
         let now = (NOVELTY_SAMPLES - 1) as f32 + ONSET_DELAY;
-        let (sin, cos) = successors(Some(last), |&beat| self.previous[beat])
-            .take(PHASE_BEATS)
-            .map(|beat| TAU * (now - beat as f32) / period)
-            .fold((0.0, 0.0), |(sin, cos), angle| {
-                (sin + angle.sin(), cos + angle.cos())
-            });
-        let phase = (sin.atan2(cos) / TAU).rem_euclid(1.0);
+        let phase = ((now - last_beat) / beat_period).rem_euclid(1.0);
         // rem_euclid rounds a tiny negative value up to 1.0
-        Some(if phase < 1.0 { phase } else { 0.0 })
+        let phase = if phase < 1.0 { phase } else { 0.0 };
+        Some((60.0 / (beat_period * self.hop_duration), phase))
     }
+}
+
+/// Least-squares line through beat positions given latest first, one beat apart: the period, and
+/// the fitted position of the latest beat. `None` for fewer than 3 beats.
+fn fit_beats(latest_first: impl Iterator<Item = f32>) -> Option<(f32, f32)> {
+    // position = last - period * k, k beats back
+    let (mut n, mut sum_k, mut sum_k2, mut sum_b, mut sum_kb) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (k, b) in latest_first.enumerate() {
+        let k = k as f32;
+        n += 1.0;
+        sum_k += k;
+        sum_k2 += k * k;
+        sum_b += b;
+        sum_kb += k * b;
+    }
+    if n < 3.0 {
+        return None;
+    }
+    let period = -(n * sum_kb - sum_k * sum_b) / (n * sum_k2 - sum_k * sum_k);
+    let last = (sum_b + period * sum_k) / n;
+    Some((period, last))
 }
 
 /// Beat tracking by dynamic programming (Müller, FMP C6S3) in `novelty`, for beats about `period`
@@ -454,6 +524,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn line_through_beats() {
+        // latest first, 80.5 hops apart, the latest at 1990.25
+        let beats = (0..6).map(|k| 1990.25 - 80.5 * k as f32);
+        let (period, last) = fit_beats(beats).unwrap();
+        assert!((period - 80.5).abs() < 1e-3 && (last - 1990.25).abs() < 1e-3);
+        // jittered beats: the line goes between them
+        let jittered = [1990.0, 1911.0, 1829.0, 1749.0, 1668.0, 1588.0];
+        let (period, last) = fit_beats(jittered.into_iter()).unwrap();
+        assert!((period - 80.4).abs() < 0.2 && (last - 1990.0).abs() < 1.0);
+        assert_eq!(fit_beats([10.0, 5.0].into_iter()), None);
+    }
+
+    #[test]
+    fn only_a_clearly_stronger_tempo_challenges() {
+        let candidate = |bpm, strength| Candidate { bpm, strength };
+        let followed = Some(candidate(128.0, 1.0));
+        assert!(challenges(candidate(100.0, 1.3), followed, 128.0));
+        assert!(!challenges(candidate(100.0, 1.2), followed, 128.0));
+        assert!(challenges(candidate(100.0, 0.1), None, 128.0));
+        // double and half tempo never do
+        assert!(!challenges(candidate(64.0, 10.0), followed, 128.0));
+        assert!(!challenges(candidate(256.0, 10.0), None, 128.0));
+        // the followed candidate itself does not
+        assert!(!challenges(candidate(128.0, 1.0), followed, 128.0));
     }
 
     #[test]

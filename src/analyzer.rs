@@ -166,37 +166,173 @@ pub(crate) mod tests {
     /// First click of the click tracks, in seconds.
     const T0: f32 = 0.1;
 
-    /// Mono click track: a kick (60 Hz, 50 ms decay) and a noise burst (10 ms) on each beat, an
-    /// optional softer hat between beats, over a noise floor.
-    pub(crate) fn click_track(
-        sample_rate: f32,
-        bpm: f32,
+    /// Part of a test track: the tempo goes linearly from `from` to `to` BPM; without drums, only
+    /// the noise floor plays.
+    #[derive(Clone, Copy, Debug)]
+    struct Segment {
         seconds: f32,
-        offbeat_hats: bool,
-    ) -> Vec<f32> {
-        let period = 60.0 / bpm;
+        from: f32,
+        to: f32,
+        drums: bool,
+    }
+
+    impl Segment {
+        fn steady(bpm: f32, seconds: f32) -> Self {
+            Self::ramp(bpm, bpm, seconds)
+        }
+
+        fn ramp(from: f32, to: f32, seconds: f32) -> Self {
+            Self {
+                seconds,
+                from,
+                to,
+                drums: true,
+            }
+        }
+
+        fn breakdown(bpm: f32, seconds: f32) -> Self {
+            Self {
+                drums: false,
+                ..Self::steady(bpm, seconds)
+            }
+        }
+    }
+
+    /// Tempo at `t` seconds into a track made of `segments` (the first beat at `T0`), the beats
+    /// played since the first one (negative before it), and whether the drums play.
+    fn tempo_at(segments: &[Segment], t: f32) -> (f32, f32, bool) {
+        let mut t = t - T0;
+        let mut beats = 0.0;
+        for (i, segment) in segments.iter().enumerate() {
+            if t < segment.seconds || i == segments.len() - 1 {
+                let bpm = segment.from + (segment.to - segment.from) * t / segment.seconds;
+                // the tempo is linear: the beats are its mean times the time
+                return (bpm, beats + t * (segment.from + bpm) / 120.0, segment.drums);
+            }
+            beats += segment.seconds * (segment.from + segment.to) / 120.0;
+            t -= segment.seconds;
+        }
+        unreachable!("a track has segments")
+    }
+
+    /// What a test track plays, over a noise floor.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Style {
+        /// A kick (60 Hz, 50 ms decay) and a noise burst (10 ms) on each beat.
+        Clicks,
+        /// Clicks, and a softer hat between beats.
+        OffbeatHats,
+        /// Kick on the beats, snare on 2 and 4, hats on eighths, random ghost hats and syncopated
+        /// kicks, random accents, and up to 3 ms of timing jitter.
+        Groove,
+    }
+
+    impl Style {
+        /// The configuration to analyse it with: the groove's hats and snare would hide its kick
+        /// from a full-band spectral flux (they make a peak at half the tempo), so only the kick's
+        /// band is used.
+        fn config(self) -> Config {
+            match self {
+                Style::Groove => Config::default().with_spectral_flux_frequency_range(20.0, 150.0),
+                Style::Clicks | Style::OffbeatHats => Config::default(),
+            }
+        }
+    }
+
+    /// Reproducible random number in `[0, 1)` for an event and a purpose (SplitMix64).
+    fn random(event: u64, purpose: u64) -> f32 {
+        let mut x = event.wrapping_mul(8).wrapping_add(purpose);
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        (x >> 40) as f32 / (1 << 24) as f32
+    }
+
+    /// Kick drum `since` seconds after it is hit.
+    fn kick(since: f32) -> f32 {
+        (std::f32::consts::TAU * 60.0 * since).sin() * (-since / 0.05).exp()
+    }
+
+    /// Dance-music kick drum `since` seconds after it is hit: a click, then a sine sweeping from
+    /// 150 Hz down to 50 Hz.
+    fn dance_kick(since: f32, noise: f32) -> f32 {
+        let sweep = 50.0 * since + 100.0 * 0.03 * (1.0 - (-since / 0.03).exp());
+        (std::f32::consts::TAU * sweep).sin() * (-since / 0.12).exp()
+            + 0.3 * noise * (-since / 0.003).exp()
+    }
+
+    /// One sample of a groove, `beats` into it at `period` seconds per beat.
+    fn groove(beats: f32, period: f32, noise: f32) -> f32 {
+        // one event per sixteenth note, 16 per bar
+        let sixteenths = beats * 4.0;
+        let event = sixteenths as u64;
+        let jitter = 0.006 * (random(event, 0) - 0.5);
+        let since = sixteenths.fract() * period / 4.0 - jitter;
+        if since < 0.0 {
+            return 0.0;
+        }
+        let hat = noise * (-since / 0.01).exp();
+        let mut sample = 0.0;
+        // kick on the beats, snare on beats 2 and 4
+        if event.is_multiple_of(4) {
+            sample += 0.5 * dance_kick(since, noise);
+        }
+        if event % 8 == 4 {
+            sample += 0.3 * noise * (-since / 0.06).exp();
+        }
+        // hats on eighths, ghost hats on some sixteenths, a kick just before some beats
+        if event.is_multiple_of(2) {
+            sample += 0.1 * hat;
+        } else if random(event, 1) < 0.3 {
+            sample += 0.06 * hat;
+        }
+        if event % 4 == 3 && random(event, 2) < 0.15 {
+            sample += 0.25 * dance_kick(since, noise);
+        }
+        (0.8 + 0.4 * random(event, 3)) * sample
+    }
+
+    /// Mono track following `segments`.
+    fn tempo_track(sample_rate: f32, segments: &[Segment], style: Style) -> Vec<f32> {
+        let seconds = T0 + segments.iter().map(|s| s.seconds).sum::<f32>();
         let mut noise = Noise(0x1234_5678_9abc_def1);
         (0..(sample_rate * seconds) as usize)
             .map(|i| {
-                let t = i as f32 / sample_rate - T0;
-                let since_beat = if t < 0.0 { f32::INFINITY } else { t % period };
-                let since_offbeat = (t - period / 2.0).rem_euclid(period);
-                let kick =
-                    (std::f32::consts::TAU * 60.0 * since_beat).sin() * (-since_beat / 0.05).exp();
-                let hat = noise.next() * (-since_beat / 0.01).exp();
-                let offbeat_hat = if offbeat_hats && t > 0.0 {
-                    noise.next() * (-since_offbeat / 0.01).exp()
-                } else {
-                    0.0
+                let (bpm, beats, drums) = tempo_at(segments, i as f32 / sample_rate);
+                let period = 60.0 / bpm;
+                let drums = match style {
+                    _ if !drums || beats < 0.0 => 0.0,
+                    Style::Groove => groove(beats, period, noise.next()),
+                    Style::Clicks | Style::OffbeatHats => {
+                        let since_beat = beats.fract() * period;
+                        let since_offbeat = (beats - 0.5).rem_euclid(1.0) * period;
+                        let hat = noise.next() * (-since_beat / 0.01).exp();
+                        let offbeat_hat = if style == Style::OffbeatHats {
+                            noise.next() * (-since_offbeat / 0.01).exp()
+                        } else {
+                            0.0
+                        };
+                        0.5 * kick(since_beat) + 0.3 * hat + 0.15 * offbeat_hat
+                    }
                 };
-                0.5 * kick + 0.3 * hat + 0.15 * offbeat_hat + 0.01 * noise.next()
+                drums + 0.01 * noise.next()
             })
             .collect()
     }
 
+    /// Click track at a steady tempo, `seconds` long.
+    pub(crate) fn click_track(sample_rate: f32, bpm: f32, seconds: f32) -> Vec<f32> {
+        tempo_track(
+            sample_rate,
+            &[Segment::steady(bpm, seconds - T0)],
+            Style::Clicks,
+        )
+    }
+
     /// Readings after each block of 512 samples, with the time of the block's end.
-    fn analyse(sample_rate: u32, samples: &[f32]) -> Vec<(f32, Data)> {
-        let mut analyzer = Analyzer::new(sample_rate, &Config::default());
+    fn analyse(sample_rate: u32, config: &Config, samples: &[f32]) -> Vec<(f32, Data)> {
+        let mut analyzer = Analyzer::new(sample_rate, config);
         samples
             .chunks(512)
             .enumerate()
@@ -209,10 +345,14 @@ pub(crate) mod tests {
     }
 
     /// Checks tempo, phase and beat count over the last 10 s of a click track.
-    fn check_click_track(sample_rate: u32, bpm: f32, offbeat_hats: bool) {
+    fn check_steady(sample_rate: u32, bpm: f32, style: Style) {
         let seconds = 30.0;
-        let track = click_track(sample_rate as f32, bpm, seconds, offbeat_hats);
-        let readings = analyse(sample_rate, &track);
+        let track = tempo_track(
+            sample_rate as f32,
+            &[Segment::steady(bpm, seconds - T0)],
+            style,
+        );
+        let readings = analyse(sample_rate, &style.config(), &track);
         let last_10_s: Vec<_> = readings
             .iter()
             .filter(|(t, _)| *t > seconds - 10.0)
@@ -239,13 +379,8 @@ pub(crate) mod tests {
         );
 
         println!(
-            "{sample_rate} Hz, {bpm} BPM{}: found {found:.2} BPM, phase error mean {mean_error:.3}, \
-             max {max_error:.3} beat",
-            if offbeat_hats {
-                " with offbeat hats"
-            } else {
-                ""
-            }
+            "{sample_rate} Hz, {bpm} BPM, {style:?}: found {found:.2} BPM, phase error mean \
+             {mean_error:.3}, max {max_error:.3} beat"
         );
 
         for pair in last_10_s.windows(2) {
@@ -260,30 +395,207 @@ pub(crate) mod tests {
         );
     }
 
+    /// How far from the music a reading may be and still follow it: BPM, and phase in beats.
+    const FOLLOW_TOLERANCE: (f32, f32) = (0.5, 0.05);
+
+    /// For each segment after the first, the seconds from its start until the readings follow the
+    /// music to its end, within `tolerance`; `None` if they never do.
+    fn reaction_times(
+        sample_rate: u32,
+        segments: &[Segment],
+        style: Style,
+        tolerance: (f32, f32),
+    ) -> Vec<Option<f32>> {
+        let track = tempo_track(sample_rate as f32, segments, style);
+        let readings = analyse(sample_rate, &style.config(), &track);
+        let follows = |t: f32, data: &Data| {
+            let (bpm, beats, _) = tempo_at(segments, t);
+            let phase_error =
+                ((data.phase - beats.rem_euclid(1.0) + 0.5).rem_euclid(1.0) - 0.5).abs();
+            data.bpm
+                .is_some_and(|found| (found - bpm).abs() < tolerance.0)
+                && phase_error < tolerance.1
+        };
+
+        let mut times = Vec::new();
+        let mut start = T0 + segments[0].seconds;
+        for segment in &segments[1..] {
+            let end = start + segment.seconds;
+            // the time of the first reading after the last one that does not follow
+            let mut since = Some(start);
+            for (t, data) in readings.iter().filter(|(t, _)| *t > start && *t <= end) {
+                if !follows(*t, data) {
+                    since = None;
+                } else if since.is_none() {
+                    since = Some(*t);
+                }
+            }
+            times.push(since.map(|t| t - start));
+            start = end;
+        }
+        times
+    }
+
+    /// Prints how fast the tracker follows each change of `segments`, within `FOLLOW_TOLERANCE`,
+    /// then checks it is within `limits` seconds.
+    fn check_reactions(
+        name: &str,
+        sample_rate: u32,
+        style: Style,
+        segments: &[Segment],
+        limits: &[f32],
+    ) {
+        check_reactions_within(name, sample_rate, style, segments, limits, FOLLOW_TOLERANCE);
+    }
+
+    /// [`check_reactions`] within `tolerance`.
+    fn check_reactions_within(
+        name: &str,
+        sample_rate: u32,
+        style: Style,
+        segments: &[Segment],
+        limits: &[f32],
+        tolerance: (f32, f32),
+    ) {
+        let times = reaction_times(sample_rate, segments, style, tolerance);
+        let shown: Vec<_> = times
+            .iter()
+            .map(|time| time.map_or("never".to_string(), |t| format!("{t:.1} s")))
+            .collect();
+        println!("{name}, {sample_rate} Hz, {style:?}: {}", shown.join(", "));
+        for (time, limit) in times.iter().zip(limits) {
+            assert!(
+                time.is_some_and(|t| t <= *limit),
+                "{name}, {sample_rate} Hz, {style:?}: follows after {shown:?}, limits {limits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_tempo_step() {
+        let segments = [Segment::steady(128.0, 20.0), Segment::steady(132.0, 20.0)];
+        check_reactions("128 -> 132 BPM", 44100, Style::Clicks, &segments, &[3.0]);
+    }
+
+    #[test]
+    fn tempo_steps() {
+        let segments = [
+            Segment::steady(128.0, 20.0),
+            Segment::steady(140.0, 20.0),
+            Segment::steady(126.0, 20.0),
+        ];
+        check_reactions(
+            "128 -> 140 -> 126 BPM",
+            44100,
+            Style::Clicks,
+            &segments,
+            &[4.0, 4.0],
+        );
+    }
+
+    #[test]
+    fn tempo_step_48000() {
+        let segments = [Segment::steady(128.0, 20.0), Segment::steady(140.0, 20.0)];
+        check_reactions("128 -> 140 BPM", 48000, Style::Clicks, &segments, &[4.0]);
+    }
+
+    #[test]
+    fn tempo_jumps() {
+        let segments = [
+            Segment::steady(128.0, 20.0),
+            Segment::steady(174.0, 20.0),
+            Segment::steady(100.0, 20.0),
+        ];
+        check_reactions(
+            "128 -> 174 -> 100 BPM",
+            44100,
+            Style::Clicks,
+            &segments,
+            &[5.0, 5.0],
+        );
+    }
+
+    #[test]
+    fn tempo_ramp() {
+        let segments = [
+            Segment::steady(124.0, 20.0),
+            Segment::ramp(124.0, 130.0, 16.0),
+            Segment::steady(130.0, 10.0),
+        ];
+        // the tempo is measured over the latest beats, about 2 s behind: 0.75 BPM on this ramp
+        check_reactions_within(
+            "124 -> 130 BPM in 16 s",
+            44100,
+            Style::Clicks,
+            &segments,
+            &[3.0, 1.0],
+            (1.0, FOLLOW_TOLERANCE.1),
+        );
+    }
+
+    #[test]
+    fn breakdown() {
+        let segments = [
+            Segment::steady(128.0, 20.0),
+            Segment::breakdown(128.0, 8.0),
+            Segment::steady(128.0, 15.0),
+        ];
+        check_reactions(
+            "128 BPM, 8 s breakdown",
+            44100,
+            Style::Clicks,
+            &segments,
+            &[0.0, 2.0],
+        );
+    }
+
     #[test]
     fn click_tracks_44100() {
         for bpm in [90.0, 120.0, 128.0, 140.0, 174.0] {
-            check_click_track(44100, bpm, false);
+            check_steady(44100, bpm, Style::Clicks);
         }
     }
 
     #[test]
     fn click_tracks_48000() {
         for bpm in [90.0, 120.0, 128.0, 140.0, 174.0] {
-            check_click_track(48000, bpm, false);
+            check_steady(48000, bpm, Style::Clicks);
         }
     }
 
     #[test]
     fn click_tracks_with_offbeat_hats() {
         for bpm in [124.0, 128.0, 135.0] {
-            check_click_track(44100, bpm, true);
+            check_steady(44100, bpm, Style::OffbeatHats);
         }
     }
 
     #[test]
+    fn grooves() {
+        for bpm in [90.0, 128.0, 174.0] {
+            check_steady(44100, bpm, Style::Groove);
+        }
+    }
+
+    #[test]
+    fn groove_tempo_changes() {
+        let segments = [
+            Segment::steady(128.0, 20.0),
+            Segment::steady(140.0, 20.0),
+            Segment::steady(174.0, 20.0),
+        ];
+        check_reactions(
+            "128 -> 140 -> 174 BPM",
+            44100,
+            Style::Groove,
+            &segments,
+            &[4.0, 5.0],
+        );
+    }
+
+    #[test]
     fn stereo_i16_input() {
-        let mono = click_track(48000.0, 128.0, 25.0, false);
+        let mono = click_track(48000.0, 128.0, 25.0);
         let stereo: Vec<i16> = mono
             .iter()
             .flat_map(|&s| {
@@ -302,12 +614,12 @@ pub(crate) mod tests {
     #[test]
     fn silence_and_noise_do_not_break_it() {
         let silence = vec![0.0; 44100 * 20];
-        let readings = analyse(44100, &silence);
+        let readings = analyse(44100, &Config::default(), &silence);
         assert_eq!(readings.last().unwrap().1, Data::default());
 
         let mut noise = Noise(42);
         let noise: Vec<f32> = (0..44100 * 20).map(|_| noise.next()).collect();
-        for (_, data) in analyse(44100, &noise) {
+        for (_, data) in analyse(44100, &Config::default(), &noise) {
             assert!(data.spectral_flux.is_finite() && data.phase.is_finite());
             assert!((0.0..1.0).contains(&data.phase));
             assert!(data.bpm.is_none_or(|bpm| bpm.is_finite()));

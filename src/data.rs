@@ -82,8 +82,10 @@ impl AudioAnalysis {
     }
 
     /// Sets the tempo of the beat clock, starting the clock if no tempo was found yet. Use it when
-    /// the tempo found is half or double the real one: tempos measured more than 10 % away from the
-    /// clock's are ignored. A value that is not a positive number is ignored.
+    /// the tempo found is half or double the real one: the clock then follows the measured tempo
+    /// closest to the given one, within 10 %. If none is that close, the strongest tempo in the
+    /// music takes over after a second, unless it is double or half the given one. A value that is
+    /// not a positive number is ignored.
     pub fn set_approximate_bpm_value(&self, approx_bpm: f32) {
         if approx_bpm.is_finite() && approx_bpm > 0.0 {
             *lock(&self.shared.bpm_hint) = Some(approx_bpm);

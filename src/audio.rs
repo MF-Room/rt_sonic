@@ -186,7 +186,7 @@ mod tests {
 
         // the hint is taken by the thread and starts the clock before any tempo is found
         *lock(&shared.bpm_hint) = Some(128.0);
-        for block in click_track(48000.0, 128.0, 25.0, false).chunks(480) {
+        for block in click_track(48000.0, 128.0, 25.0).chunks(480) {
             while producer.slots() < block.len() {
                 thread::sleep(Duration::from_millis(1));
             }

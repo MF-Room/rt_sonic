@@ -28,10 +28,18 @@ The audio callback only hands the samples over to an analysis thread through a w
 so that it always returns in time. Every 256 samples (5.8 ms at 44.1 kHz), that thread:
 
 1. the spectral flux of the last 1024 samples measures the onsets;
-2. the autocorrelation of the last ~11.6 s of spectral flux gives the tempo;
+2. the autocorrelation of the last ~11.6 s of spectral flux, the latest seconds weighing most, gives
+   the candidate tempos: the one closest to the beat clock's is followed, another one takes over
+   when its peak stays clearly higher for a second;
 3. a dynamic program ([Müller, FMP C6S3](https://www.audiolabs-erlangen.de/resources/MIR/FMP/C6/C6S3_BeatTracking.html))
-   finds the beats in that window at this tempo, which gives the phase;
-4. a beat clock follows both smoothly and keeps running through breaks.
+   finds the beats in that window at this tempo, and a line through the latest 6 of them gives the
+   current tempo and phase;
+4. a beat clock follows them smoothly and keeps running through breaks.
+
+A tempo change is followed in about 3 s (2.7–4.3 s in the tests, from 128 → 132 to 174 → 100 BPM).
+For four-on-the-floor music, restricting the spectral flux to the kick
+(`Config::default().with_spectral_flux_frequency_range(20.0, 150.0)`) keeps loud claps and hats from
+making it lock on half the tempo.
 
 The device is opened in its default configuration: any sample rate, channel count and sample format.
 Stream errors other than overruns are reported through the [`log`](https://docs.rs/log) crate.
@@ -47,9 +55,12 @@ the tempo, Esc to quit.
 
 ## Tests
 
-`cargo test` runs synthetic click tracks (90 to 174 BPM, 44.1 and 48 kHz, with and without offbeat
-hats) through the whole analysis and checks the tempo, the phase and the beat count; no audio device
-needed.
+`cargo test` runs synthetic tracks through the whole analysis, no audio device needed:
+
+- click tracks (90 to 174 BPM, 44.1 and 48 kHz, with and without offbeat hats) and a groove with
+  ghost notes and timing jitter: checks the tempo, the phase and the beat count;
+- tempo steps, jumps, a DJ-style ramp and a breakdown: checks how fast the tempo and phase follow
+  (the times are printed with `cargo test -- --nocapture`).
 
 ## License
 
