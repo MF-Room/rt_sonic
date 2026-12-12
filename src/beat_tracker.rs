@@ -1,384 +1,484 @@
-use circular_buffer::CircularBuffer;
-use itertools::Itertools;
-use realfft::num_complex::Complex32;
-use realfft::num_traits::Euclid;
-use std::vec;
+use std::f32::consts::TAU;
+use std::iter::successors;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
 
-use crate::buffer::Buffer;
+use circular_buffer::FixedCircularBuffer;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
+
 use crate::config::Config;
-use crate::{MAX_BPM, MIN_BPM, NOVELTY_SAMPLES, SOUND_SAMPLES_PER_NOVELTY_SAMPLE};
+use crate::{FFT_SIZE, HOP_SIZE, NOVELTY_SAMPLES};
 
-fn compute_penalty(n: usize, beat_ref: usize, factor: f32) -> Vec<f32> {
-    (1..n)
-        .map(|i| -(i as f32 / beat_ref as f32).log2().powi(2) * factor)
-        .collect()
-}
+/// Weight of the tempo penalty in the beat-tracking dynamic program.
+const SCORE_FACTOR: f32 = 10.0;
+/// Size of the zero-padded autocorrelation FFT: at least twice `NOVELTY_SAMPLES`, so that the
+/// autocorrelation does not wrap around.
+const ACF_SIZE: usize = 4096;
+/// Tempo candidates kept from the autocorrelation peaks.
+const CANDIDATES: usize = 3;
+/// Binomial kernel the autocorrelation is smoothed with before its peaks are searched.
+const SMOOTHING: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+/// Once the clock runs, measured tempos further than this (relative) from its tempo are ignored.
+const BPM_TOLERANCE: f32 = 0.1;
+/// Most recent tracked beats from which the phase is measured.
+const PHASE_BEATS: usize = 8;
+/// Share of the tempo error the clock corrects at each hop.
+const K_BPM: f32 = 0.001;
+/// Share of the phase error the clock corrects at each hop.
+const K_PHASE: f32 = 0.01;
+/// Delay, in hops, between an onset and the peak of its spectral flux: the flux of a new sound
+/// grows fastest when the sound fills half of the FFT frame.
+const ONSET_DELAY: f32 = FFT_SIZE as f32 / 2.0 / HOP_SIZE as f32;
 
-pub struct Clock {
+/// Beat clock: runs at its tempo between measurements, which steer it smoothly.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clock {
     bpm: f32,
-    // phase is within [0,1]
+    /// Position within the current beat, in `[0, 1)`.
     phase: f32,
-    onset_count: u64,
+    beats: u64,
+    /// Phase correction, in beats, applied during the next `advance`.
+    correction: f32,
 }
 
 impl Clock {
-    pub fn new(bpm: f32, phase: f32) -> Self {
-        Clock {
+    fn new(bpm: f32, phase: f32) -> Self {
+        Self {
             bpm,
             phase,
-            onset_count: 0,
+            beats: 0,
+            correction: 0.0,
         }
     }
-    pub fn advance(&mut self, dt: f32) {
-        let frequency = self.bpm / 60.0;
-        let (onset_increment, new_phase) = (self.phase + dt * frequency).div_rem_euclid(&1.0);
-        self.phase = new_phase;
-        self.onset_count += onset_increment as u64;
-    }
-    pub fn get_phase(&self) -> f32 {
-        self.phase as f32
-    }
-    pub fn get_bpm(&self) -> f32 {
+
+    /// Tempo, in BPM.
+    pub(crate) fn bpm(&self) -> f32 {
         self.bpm
     }
-    pub fn get_onset_count(&self) -> u64 {
-        self.onset_count
+
+    /// Position within the current beat, in `[0, 1)`: 0 is on the beat.
+    pub(crate) fn phase(&self) -> f32 {
+        self.phase
     }
-    pub fn update(&mut self, bpm: f32, phase: f32, kbpm: f32, kphase: f32) {
-        self.bpm += kbpm * (bpm - self.bpm);
-        self.phase += kphase * (phase - self.phase);
+
+    /// Beats counted since the clock started.
+    pub(crate) fn beats(&self) -> u64 {
+        self.beats
     }
-    pub fn override_bpm(&mut self, bpm: f32) {
-        self.bpm = bpm;
+
+    /// Moves the clock `dt` seconds forward, with the pending phase correction. The correction is
+    /// limited so that the clock never goes back nor more than doubles its speed: every beat is
+    /// counted once.
+    fn advance(&mut self, dt: f32) {
+        let step = dt * self.bpm / 60.0;
+        let correction = self.correction.clamp(-step / 2.0, step);
+        self.correction = 0.0;
+        let position = self.phase + step + correction;
+        self.beats += position as u64;
+        self.phase = position.fract();
+    }
+
+    /// Steers the clock toward a measured tempo and phase.
+    fn steer(&mut self, bpm: f32, phase: f32) {
+        self.bpm += K_BPM * (bpm - self.bpm);
+        self.correction = K_PHASE * ((phase - self.phase + 0.5).rem_euclid(1.0) - 0.5);
     }
 }
 
-pub struct BeatTracker<const N: usize> {
-    pub clock: Option<Clock>,
-    scores: CircularBuffer<N, f32>,
-    previous_beats: CircularBuffer<N, Option<usize>>,
-    current_bpm_offset: usize,
-    factor: f32,
-    novelty: CircularBuffer<N, f32>,
-    pub buffer: Buffer,
-    pub previous_bpm_meaures: CircularBuffer<100, f32>,
+/// Finds the tempo and the beats in the spectral flux (the novelty curve), and runs the beat clock.
+///
+/// It allocates nothing after [`BeatTracker::new`].
+pub(crate) struct BeatTracker {
+    /// Duration of a hop, in seconds.
+    hop_duration: f32,
+    min_bpm: f32,
+    max_bpm: f32,
+    /// Autocorrelation lags of the tempo range, in hops.
+    lags: RangeInclusive<usize>,
+    novelty: Box<FixedCircularBuffer<f32, NOVELTY_SAMPLES>>,
+    acf_fft: Arc<dyn RealToComplex<f32>>,
+    acf_ifft: Arc<dyn ComplexToReal<f32>>,
+    acf_input: Vec<f32>,
+    acf_spectrum: Vec<Complex32>,
+    acf: Vec<f32>,
+    acf_scratch: Vec<Complex32>,
+    /// Normalized novelty for the dynamic program.
+    normalized: Vec<f32>,
+    penalty: Vec<f32>,
+    scores: Vec<f32>,
+    previous: Vec<Option<usize>>,
+    clock: Option<Clock>,
 }
 
-impl<const N: usize> BeatTracker<N> {
-    pub fn new(score_factor: f32) -> Self {
+impl BeatTracker {
+    /// Creates a tracker for novelty values `hop_duration` seconds apart.
+    pub(crate) fn new(hop_duration: f32, config: &Config) -> Self {
+        let (min_bpm, max_bpm) = config.get_bpm_range();
+        let lag = |bpm: f32| 60.0 / (bpm * hop_duration);
+        // a peak is compared to its smoothed neighbours, `SMOOTHING` reaches 2 lags further; long
+        // lags overlap too little to be measured
+        let lags = (lag(max_bpm).floor() as usize).max(3)
+            ..=(lag(min_bpm).ceil() as usize).min(NOVELTY_SAMPLES / 2);
+
+        let mut planner = RealFftPlanner::<f32>::new();
+        let acf_fft = planner.plan_fft_forward(ACF_SIZE);
+        let acf_ifft = planner.plan_fft_inverse(ACF_SIZE);
+        let scratch_len = acf_fft.get_scratch_len().max(acf_ifft.get_scratch_len());
+
         Self {
+            hop_duration,
+            min_bpm,
+            max_bpm,
+            lags,
+            novelty: FixedCircularBuffer::boxed(),
+            acf_input: acf_fft.make_input_vec(),
+            acf_spectrum: acf_fft.make_output_vec(),
+            acf: acf_ifft.make_output_vec(),
+            acf_scratch: vec![Complex32::default(); scratch_len],
+            acf_fft,
+            acf_ifft,
+            normalized: vec![0.0; NOVELTY_SAMPLES],
+            penalty: Vec::with_capacity(2 * NOVELTY_SAMPLES),
+            scores: vec![0.0; NOVELTY_SAMPLES],
+            previous: vec![None; NOVELTY_SAMPLES],
             clock: None,
-            scores: CircularBuffer::new(),
-            previous_beats: CircularBuffer::new(),
-            current_bpm_offset: 0,
-            factor: score_factor,
-            novelty: CircularBuffer::new(),
-            buffer: Buffer::new(),
-            previous_bpm_meaures: CircularBuffer::new(),
         }
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.novelty.len() == N
+    /// The beat clock, once a tempo was found or given.
+    pub(crate) fn clock(&self) -> Option<&Clock> {
+        self.clock.as_ref()
     }
 
-    fn normalize_novelty(&self) -> Vec<f32> {
-        let novelty_max = self.novelty.iter().max_by(|a, b| a.total_cmp(b)).unwrap();
-        self.novelty.iter().map(|s| s / novelty_max).collect_vec()
+    /// Sets the tempo of the beat clock, starting it if needed.
+    pub(crate) fn set_bpm(&mut self, bpm: f32) {
+        match &mut self.clock {
+            Some(clock) => clock.bpm = bpm,
+            None => self.clock = Some(Clock::new(bpm, 0.0)),
+        }
     }
 
-    fn init(&mut self, bpm: usize) {
-        self.current_bpm_offset = bpm;
-
-        let n = self.novelty.len();
-        assert_eq!(n, N);
-
-        let penalty = compute_penalty(n, self.current_bpm_offset, self.factor);
-        self.scores.fill(0.0);
-        self.previous_beats.fill(None);
-
-        let novelty = self.normalize_novelty();
-
-        self.scores[0] = novelty[0];
-
-        // dynamic programming algorithm
-        // https://www.audiolabs-erlangen.de/resources/MIR/FMP/C6/C6S3_BeatTracking.html
-        (1..n).for_each(|i| {
-            // compute best score for a beat at i
-            let (best_idx, best_score) = (0..i)
-                .map(|j| (j, self.scores[j] + penalty[i - j - 1]))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .unwrap();
-
-            if best_score <= 0.0 {
-                // first beat of sequence
-                self.scores[i] = novelty[i];
-                self.previous_beats[i] = None;
-            } else {
-                self.scores[i] = novelty[i] + best_score;
-                self.previous_beats[i] = Some(best_idx);
-            }
-        });
-    }
-
-    pub fn push_new_sample(&mut self, new_novelty_sample: f32) {
-        self.novelty.push_back(new_novelty_sample);
-    }
-
-    pub fn update(&mut self, bpm: usize) {
-        self.init(bpm);
-        return;
-
-        let diff = bpm as f32 / self.current_bpm_offset as f32;
-        if diff > 1.05 || diff < 0.95 {
-            // bpm too different, reset
-            self.init(bpm);
+    /// Adds the novelty of a hop `dt` seconds after the previous one, and steers the clock once
+    /// the window is full.
+    pub(crate) fn push(&mut self, novelty: f32, dt: f32) {
+        if let Some(clock) = &mut self.clock {
+            clock.advance(dt);
+        }
+        self.novelty.push_back(novelty);
+        if !self.novelty.is_full() {
             return;
         }
 
-        // update scores and previous beats
-        self.previous_beats.iter_mut().for_each(|previous_beat| {
-            if let Some(b) = previous_beat {
-                if *b == 0 {
-                    *previous_beat = None;
-                } else {
-                    *b -= 1;
-                }
-            }
-        });
-
-        // avoid score divergence
-        let min_value = *self.scores.iter().min_by(|a, b| a.total_cmp(b)).unwrap();
-        self.scores.iter_mut().for_each(|v| *v -= min_value);
-
-        // beat tracking with just the last step + backtracking
-        self.scores.push_back(0.0);
-        self.previous_beats.push_back(None);
-
-        let n = self.novelty.len();
-        let novelty = self.normalize_novelty();
-        assert_eq!(n, N);
-        let penalty = compute_penalty(n, bpm, self.factor);
-
-        // compute best score for a beat at i
-        let (best_idx, best_score) = (0..n - 1)
-            // n-1 -> last index
-            // j -> current index
-            // -1 because penalty[0] is for a difference of 1
-            .map(|j| (j, self.scores[j] + penalty[n - 1 - j - 1]))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
-
-        if best_score <= 0.0 {
-            // first beat of sequence
-            // should never happen here, but who knows
-            self.scores[n - 1] = novelty[n - 1];
-            self.previous_beats[n - 1] = None;
-        } else {
-            self.scores[n - 1] = novelty[n - 1] + best_score;
-            self.previous_beats[n - 1] = Some(best_idx);
+        let Some(bpm) = self.measure_tempo() else {
+            return;
+        };
+        let period = 60.0 / (bpm * self.hop_duration);
+        let Some(phase) = self.measure_phase(period) else {
+            return;
+        };
+        match &mut self.clock {
+            Some(clock) => clock.steer(bpm, phase),
+            None => self.clock = Some(Clock::new(bpm, phase)),
         }
     }
 
-    pub fn get_current_beat_sequence(&self) -> Vec<usize> {
-        // backtracking
-        let first_beat = self
-            .scores
-            .iter()
-            .position_max_by(|a, b| a.total_cmp(b))
-            .unwrap();
-
-        let mut beat_sequence = vec![first_beat];
-
-        let mut current_beat = first_beat;
-
-        while self.previous_beats[current_beat].is_some() {
-            current_beat = self.previous_beats[current_beat].unwrap();
-            beat_sequence.push(current_beat);
-        }
-
-        beat_sequence.into_iter().rev().collect()
-    }
-
-    fn find_probable_bpms(&mut self, config: &Config, best_n: usize) -> Vec<f32> {
-        self.buffer.onset_input = self.novelty.iter().copied().collect();
-        self.buffer
-            .bpm_r2c
-            .process_with_scratch(
-                &mut self.buffer.onset_input,
-                &mut self.buffer.onset_output,
-                &mut self.buffer.onset_scratch,
-            )
-            .unwrap();
-
-        let c2r = self.buffer.fft_planner.plan_fft_inverse(NOVELTY_SAMPLES);
-        let mut input = self
-            .buffer
-            .onset_output
-            .iter()
-            .map(|v| Complex32::new(v.norm_sqr(), 0.0))
-            .collect_vec();
-        let mut output = c2r.make_output_vec();
-        let mut scratch = c2r.make_scratch_vec();
-
-        c2r.process_with_scratch(&mut input, &mut output, &mut scratch)
-            .unwrap();
-
-        output
-            .iter()
-            .enumerate()
-            .skip(1)
-            // i -> bpm
-            .map(|(i, &a)| {
-                let t = i as f32 * SOUND_SAMPLES_PER_NOVELTY_SAMPLE as f32
-                    / config.get_sampling_frequency();
-                let bpm = 60.0 / t;
-                (bpm, a)
-            })
-            .filter(|(bpm, _)| *bpm < MAX_BPM && *bpm > MIN_BPM)
-            .collect_vec() // (bpm, amplitude) vec
-            // take all local minima
-            .windows(3)
-            .filter(|w| w[1].1 > w[0].1 && w[1].1 > w[2].1)
-            .map(|w| w[1].clone())
-            .sorted_by(|(_, a1), (_, a2)| a1.total_cmp(a2))
-            .rev()
-            .map(|(bpm, _)| bpm)
-            .take(best_n)
-            .collect()
-    }
-
-    pub fn find_best_bpm(&mut self, config: &Config) -> Option<f32> {
-        // find best 3 bpms
-        let probable_bpms = self.find_probable_bpms(config, 3);
-        match self.clock.as_ref() {
-            None => Some(*probable_bpms.first().unwrap()),
+    /// Tempo of the window: the strongest candidate, or once the clock runs, the candidate closest
+    /// to its tempo if within `BPM_TOLERANCE`.
+    fn measure_tempo(&mut self) -> Option<f32> {
+        let candidates = self.tempo_candidates();
+        match &self.clock {
+            None => candidates.into_iter().next(),
             Some(clock) => {
-                let current_bpm = clock.get_bpm();
-
-                // If we have a bpm estimation, take the closest bpm
-                let (best_bpm, distance) = probable_bpms
+                let distance = |bpm: f32| (bpm - clock.bpm).abs();
+                candidates
                     .into_iter()
-                    .map(|bpm| (bpm, (bpm - current_bpm).abs()))
-                    .sorted_by(|(_, v1), (_, v2)| v1.total_cmp(v2))
-                    .next()
-                    .unwrap();
-
-                if distance / current_bpm < 0.1 {
-                    Some(best_bpm)
-                } else {
-                    None
-                }
+                    .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+                    .filter(|&bpm| distance(bpm) < BPM_TOLERANCE * clock.bpm)
             }
         }
     }
 
-    fn duration_to_novelty_offset(duration: f32, config: &Config) -> usize {
-        (duration / (SOUND_SAMPLES_PER_NOVELTY_SAMPLE as f32 / config.get_sampling_frequency()))
-            as usize
-    }
-
-    fn novelty_offset_to_duration(offset: usize, config: &Config) -> f32 {
-        offset as f32 * SOUND_SAMPLES_PER_NOVELTY_SAMPLE as f32 * config.get_sampling_frequency()
-    }
-
-    pub fn compute_phase(&self, config: &Config) -> f32 {
-        let beat_sequence = self.get_current_beat_sequence();
-        let beat_duration = Self::novelty_offset_to_duration(self.current_bpm_offset, config);
-
-        let phase = beat_sequence
-            .iter()
-            .map(|b| {
-                let timing = Self::novelty_offset_to_duration(*b, config);
-                let phase = timing / beat_duration;
-                let closest_phase_low = phase.fract();
-                let closest_phase_high = closest_phase_low - 1.0;
-
-                if closest_phase_high.abs() < closest_phase_low.abs() {
-                    closest_phase_high
-                } else {
-                    closest_phase_low
-                }
-            })
-            .sum::<f32>()
-            / beat_sequence.len() as f32;
-
-        if phase < 0.0 { phase + 1.0 } else { phase }
-    }
-
-    pub fn previous_bpms_std(&self) -> f32 {
-        let mean =
-            self.previous_bpm_meaures.iter().sum::<f32>() / self.previous_bpm_meaures.len() as f32;
-        self.previous_bpm_meaures
-            .iter()
-            .map(|&b| (b - mean).powi(2))
-            .sum::<f32>()
-            .sqrt()
-    }
-}
-
-fn beat_tracking(novelty: &[f32], bpm: usize, factor: f32) -> Vec<usize> {
-    let n = novelty.len();
-    let penalty = compute_penalty(n, bpm, factor);
-    let mut scores = vec![0.0; n];
-    let mut previous_beats = vec![None; n];
-
-    scores[0] = novelty[0];
-
-    // dynamic programming algorithm
-    // https://www.audiolabs-erlangen.de/resources/MIR/FMP/C6/C6S3_BeatTracking.html
-    (1..n).for_each(|i| {
-        // compute best score for a beat at i
-        let (best_idx, best_score) = (0..i)
-            .map(|j| (j, scores[j] + penalty[i - j - 1]))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
-
-        if best_score <= 0.0 {
-            // first beat of sequence
-            scores[i] = novelty[i];
-            previous_beats[i] = None;
-        } else {
-            scores[i] = novelty[i] + best_score;
-            previous_beats[i] = Some(best_idx);
+    /// Tempos of the highest autocorrelation peaks of the novelty in the tempo range, strongest
+    /// first; none in silence.
+    fn tempo_candidates(&mut self) -> impl IntoIterator<Item = f32> + use<> {
+        let n = self.novelty.len();
+        let mean = self.novelty.iter().sum::<f32>() / n as f32;
+        for (x, &v) in self.acf_input.iter_mut().zip(self.novelty.iter()) {
+            *x = v - mean;
         }
-    });
+        // the FFT uses its input as scratch space: the zero padding is rewritten every time
+        self.acf_input[n..].fill(0.0);
 
-    // backtracking
-    let first_beat = scores
-        .iter()
-        .position_max_by(|a, b| a.total_cmp(b))
-        .unwrap();
+        // autocorrelation = inverse FFT of the power spectrum
+        self.acf_fft
+            .process_with_scratch(
+                &mut self.acf_input,
+                &mut self.acf_spectrum,
+                &mut self.acf_scratch,
+            )
+            .expect("buffers made by the FFT plan");
+        for bin in &mut self.acf_spectrum {
+            *bin = Complex32::new(bin.norm_sqr(), 0.0);
+        }
+        self.acf_ifft
+            .process_with_scratch(&mut self.acf_spectrum, &mut self.acf, &mut self.acf_scratch)
+            .expect("buffers made by the FFT plan");
 
-    let mut beat_sequence = vec![first_beat];
-    let mut current_beat = first_beat;
+        // onsets make peaks 1 or 2 lags wide: sampled between two lags, a peak looks much lower
+        // than at its double lag, which then wins (half tempo); smoothing widens them
+        let acf = &self.acf;
+        let smoothed = |lag: usize| -> f32 {
+            SMOOTHING
+                .iter()
+                .enumerate()
+                .map(|(k, w)| w * acf[lag + k - SMOOTHING.len() / 2])
+                .sum()
+        };
 
-    while previous_beats[current_beat].is_some() {
-        current_beat = previous_beats[current_beat].unwrap();
-        beat_sequence.push(current_beat);
+        // (bpm, strength), strongest first; a strength of 0 marks an empty slot
+        let mut best = [(0.0, 0.0); CANDIDATES];
+        for lag in self.lags.clone() {
+            let (left, peak, right) = (smoothed(lag - 1), smoothed(lag), smoothed(lag + 1));
+            if !(peak > left && peak > right && peak > 0.0) {
+                continue;
+            }
+            // top of the parabola through the three points, within half a lag of `lag`
+            let offset = 0.5 * (left - right) / (left - 2.0 * peak + right);
+            let strength = peak - 0.25 * (left - right) * offset;
+            let bpm = 60.0 / ((lag as f32 + offset) * self.hop_duration);
+            if bpm > self.min_bpm && bpm < self.max_bpm && strength > best[CANDIDATES - 1].1 {
+                best[CANDIDATES - 1] = (bpm, strength);
+                best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            }
+        }
+        best.into_iter()
+            .filter(|&(_, strength)| strength > 0.0)
+            .map(|(bpm, _)| bpm)
     }
 
-    beat_sequence.into_iter().rev().collect()
+    /// Phase now (at the end of the window) of the beats tracked at `period` hops per beat; `None`
+    /// in silence.
+    fn measure_phase(&mut self, period: f32) -> Option<f32> {
+        let max = self.novelty.iter().copied().fold(0.0, f32::max);
+        if max <= 0.0 {
+            return None;
+        }
+        for (x, &v) in self.normalized.iter_mut().zip(self.novelty.iter()) {
+            *x = v / max;
+        }
+        let last = track_beats(
+            &self.normalized,
+            period,
+            SCORE_FACTOR,
+            &mut self.penalty,
+            &mut self.scores,
+            &mut self.previous,
+        );
+
+        // each recent beat tells where the beat clock should be now; their circular mean is the phase
+        let now = (NOVELTY_SAMPLES - 1) as f32 + ONSET_DELAY;
+        let (sin, cos) = successors(Some(last), |&beat| self.previous[beat])
+            .take(PHASE_BEATS)
+            .map(|beat| TAU * (now - beat as f32) / period)
+            .fold((0.0, 0.0), |(sin, cos), angle| {
+                (sin + angle.sin(), cos + angle.cos())
+            });
+        let phase = (sin.atan2(cos) / TAU).rem_euclid(1.0);
+        // rem_euclid rounds a tiny negative value up to 1.0
+        Some(if phase < 1.0 { phase } else { 0.0 })
+    }
 }
 
-#[test]
-fn simple_beat_tracking() {
-    let novelty = [0.1, 0.0, 1.0, 0.0, 1.0, 0.8, 0.0, 0.2, 0.4, 1.0, 0.0];
-    let beat_sequence = beat_tracking(&novelty, 3, 1.0);
-    assert_eq!(&beat_sequence, &[2, 5, 9]);
+/// Beat tracking by dynamic programming (Müller, FMP C6S3) in `novelty`, for beats about `period`
+/// samples apart. Returns the last beat of the best sequence; `previous[beat]` is the beat before.
+///
+/// `scores[i]` is the best score of a beat sequence ending at `i`: the novelty at its beats minus,
+/// for each gap, `factor * log2(gap / period)²`. Only gaps from `period / 2` to `2 * period` are
+/// tried: other gaps cost more than `factor` and lose to a sequence with a beat in between (the
+/// test `restricted_search_matches_full_search` checks it). `penalty` is a work buffer.
+fn track_beats(
+    novelty: &[f32],
+    period: f32,
+    factor: f32,
+    penalty: &mut Vec<f32>,
+    scores: &mut [f32],
+    previous: &mut [Option<usize>],
+) -> usize {
+    let min_gap = ((period / 2.0) as usize).max(1);
+    let max_gap = ((period * 2.0).ceil() as usize).max(min_gap);
+    // penalty[k] is for a gap of `max_gap - k`: in the order of the candidate beats below
+    penalty.clear();
+    penalty.extend(
+        (min_gap..=max_gap)
+            .rev()
+            .map(|gap| -factor * (gap as f32 / period).log2().powi(2)),
+    );
+
+    for i in 0..novelty.len() {
+        let mut best = None;
+        if i >= min_gap {
+            let first = i.saturating_sub(max_gap);
+            let (k, score) = last_max_sum(
+                &scores[first..=i - min_gap],
+                &penalty[max_gap - (i - first)..],
+            );
+            best = Some((first + k, score));
+        }
+        (scores[i], previous[i]) = match best {
+            Some((j, score)) if score > 0.0 => (novelty[i] + score, Some(j)),
+            // no worthwhile beat before: a sequence starts here
+            _ => (novelty[i], None),
+        };
+    }
+
+    (0..novelty.len())
+        .reduce(|best, i| if scores[i] >= scores[best] { i } else { best })
+        .expect("novelty is not empty")
 }
 
-// #[test]
-// fn iterative_beat_tracking() {
-//     let novelty = [0.1, 0.0, 1.0, 0.0, 1.0, 0.8, 0.0, 0.2, 0.4, 1.0, 0.0];
-//     let mut tracker = BeatTracker::<11>::new(1.0);
-//     novelty.into_iter().for_each(|v| tracker.push_new_sample(v));
-//     tracker.init(3);
-//     assert_eq!(tracker.get_current_beat_sequence(), &[2, 5, 9]);
-//     tracker.push_new_sample(0.0);
-//     tracker.update(3);
-//     assert_eq!(tracker.get_current_beat_sequence(), &[1, 4, 8]);
-//     tracker.push_new_sample(1.0);
-//     tracker.update(3);
-//     assert_eq!(tracker.get_current_beat_sequence(), &[0, 3, 7, 10]);
-// }
+/// Position and value of the largest `a[k] + b[k]`, the last one on a tie (the latest beat).
+///
+/// The inner loop of the beat tracking: the maximum is taken over independent lanes, which the
+/// compiler vectorizes, then searched for from the end.
+fn last_max_sum(a: &[f32], b: &[f32]) -> (usize, f32) {
+    const LANES: usize = 8;
+    let (a_chunks, a_rest) = a.as_chunks::<LANES>();
+    let (b_chunks, b_rest) = b[..a.len()].as_chunks::<LANES>();
+    let mut lanes = [f32::NEG_INFINITY; LANES];
+    for (a, b) in a_chunks.iter().zip(b_chunks) {
+        for lane in 0..LANES {
+            let sum = a[lane] + b[lane];
+            if sum > lanes[lane] {
+                lanes[lane] = sum;
+            }
+        }
+    }
+    let max = a_rest
+        .iter()
+        .zip(b_rest)
+        .map(|(a, b)| a + b)
+        .chain(lanes)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let position = a
+        .iter()
+        .zip(b)
+        .rposition(|(a, b)| a + b == max)
+        .expect("the maximum is one of the sums");
+    (position, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Beat sequence of `track_beats`, first beat first.
+    fn beats(novelty: &[f32], period: f32, factor: f32) -> Vec<usize> {
+        let n = novelty.len();
+        let (mut penalty, mut scores, mut previous) = (Vec::new(), vec![0.0; n], vec![None; n]);
+        let last = track_beats(
+            novelty,
+            period,
+            factor,
+            &mut penalty,
+            &mut scores,
+            &mut previous,
+        );
+        let mut beats: Vec<_> = successors(Some(last), |&b| previous[b]).collect();
+        beats.reverse();
+        beats
+    }
+
+    /// The same dynamic program, trying every gap.
+    fn beats_full_search(novelty: &[f32], period: f32, factor: f32) -> Vec<usize> {
+        let n = novelty.len();
+        let mut scores = vec![0.0f32; n];
+        let mut previous = vec![None; n];
+        scores[0] = novelty[0];
+        for i in 1..n {
+            let (j, score) = (0..i)
+                .map(|j| {
+                    let gap = (i - j) as f32;
+                    (j, scores[j] - factor * (gap / period).log2().powi(2))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            (scores[i], previous[i]) = if score > 0.0 {
+                (novelty[i] + score, Some(j))
+            } else {
+                (novelty[i], None)
+            };
+        }
+        let mut beat = (0..n)
+            .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+            .unwrap();
+        let mut beats = vec![beat];
+        while let Some(b) = previous[beat] {
+            beat = b;
+            beats.push(beat);
+        }
+        beats.reverse();
+        beats
+    }
+
+    #[test]
+    fn simple_beat_tracking() {
+        let novelty = [0.1, 0.0, 1.0, 0.0, 1.0, 0.8, 0.0, 0.2, 0.4, 1.0, 0.0];
+        assert_eq!(beats(&novelty, 3.0, 1.0), [2, 5, 9]);
+    }
+
+    #[test]
+    fn restricted_search_matches_full_search() {
+        let mut seed = 7u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1 << 24) as f32
+        };
+        for true_period in [52.0, 70.0, 86.0, 115.0, 160.0, 200.0] {
+            // onsets every `true_period` with a jitter of ±2, some missing, over noise
+            let mut novelty: Vec<f32> = (0..NOVELTY_SAMPLES).map(|_| 0.2 * random()).collect();
+            let mut t = 30.0 * random();
+            while (t as usize) < NOVELTY_SAMPLES {
+                if random() > 0.15 {
+                    let i = ((t + 4.0 * random() - 2.0).max(0.0) as usize).min(NOVELTY_SAMPLES - 1);
+                    novelty[i] = 0.5 + 0.5 * random();
+                }
+                t += true_period;
+            }
+            for period in [true_period, true_period * 1.03, true_period / 1.03] {
+                assert_eq!(
+                    beats(&novelty, period, SCORE_FACTOR),
+                    beats_full_search(&novelty, period, SCORE_FACTOR),
+                    "period {period}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clock_counts_each_beat_once() {
+        let mut clock = Clock::new(120.0, 0.9);
+        // 120 BPM = 2 beats/s; a phase measured just after the beat pulls the clock forward,
+        // one measured just before pulls it back
+        let mut beats = Vec::new();
+        for i in 0..1000 {
+            clock.advance(0.005);
+            let measured = if i % 2 == 0 { 0.02 } else { 0.98 };
+            clock.steer(120.0, (clock.phase + measured).fract());
+            beats.push(clock.beats);
+        }
+        assert!(beats.windows(2).all(|w| w[1] - w[0] <= 1));
+        assert!(clock.phase >= 0.0 && clock.phase < 1.0);
+        // from 0.9, 5 s at 2 beats/s end at 10.9
+        assert_eq!(clock.beats, 10);
+    }
+
+    #[test]
+    fn clock_corrects_across_the_beat() {
+        // clock at 0.98, music at 0.02: the clock must move forward by 0.04, not back by 0.96
+        let mut clock = Clock::new(120.0, 0.98);
+        clock.steer(120.0, 0.02);
+        assert!((clock.correction - K_PHASE * 0.04).abs() < 1e-6);
+    }
+}

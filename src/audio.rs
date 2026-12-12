@@ -1,160 +1,203 @@
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use promptly::prompt_default;
-use std::sync::{Arc, Mutex};
+use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::beat_tracker::{BeatTracker, Clock};
+use crate::analyzer::Analyzer;
 use crate::config::Config;
-use crate::data::Data;
+use crate::data::{AudioAnalysis, Shared, lock};
 use crate::error::RTSonicError;
-use crate::{
-    AudioAnalysis, FFT_SIZE, NOVELTY_SAMPLES, SCORE_FACTOR, SOUND_SAMPLES_PER_NOVELTY_SAMPLE,
-};
 
-pub fn init(
-    config: Config,
-    device_id: Option<u32>,
-) -> Result<crate::data::AudioAnalysis, RTSonicError> {
+/// Audio the ring buffer between the audio callback and the analysis thread holds, in seconds.
+const RING_SECONDS: u32 = 2;
+/// How long the analysis thread sleeps once it caught up with the audio.
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Starts analysing an input device of the default audio host.
+///
+/// Lists the input devices on stdout; without a `device_id`, asks for one on the terminal (0 by
+/// default). The device is opened in its default configuration, at any sample rate, channel count
+/// and sample format. Stream errors other than overruns (counted in
+/// [`Data::dropouts`](crate::Data::dropouts)) are logged with the `log` crate.
+pub fn init(config: Config, device_id: Option<u32>) -> Result<AudioAnalysis, RTSonicError> {
     let host = cpal::default_host();
     let devices: Vec<_> = host.input_devices()?.collect();
-
-    for (i, d) in devices.iter().enumerate() {
-        println!("[DEVICE {}] {}", i, d.description()?);
+    for (i, device) in devices.iter().enumerate() {
+        println!("[DEVICE {i}] {}", device.description()?);
     }
-    let device_id = device_id
-        .map(Ok)
-        .unwrap_or_else(|| prompt_default("Select Device Id", 0))? as usize;
-
-    let device = &devices[device_id];
-    let dev_config = device.default_input_config()?;
-
-    println!("[DEFAULT AUDIO CONFIG] {:?}", dev_config);
-
-    let mut beat_tracker = BeatTracker::new(SCORE_FACTOR);
-
-    let err_fn = move |err| {
-        eprintln!("an error occurred on stream: {}", err);
+    let device_id = match device_id {
+        Some(id) => id as usize,
+        None => prompt_default("Select Device Id", 0usize)?,
     };
+    let device = devices
+        .get(device_id)
+        .ok_or(RTSonicError::InvalidDevice(device_id))?;
 
-    let audio_data = Data::default();
-    let audio_data_arc = Arc::new(Mutex::new(audio_data));
-    let audio_data_arc1 = audio_data_arc.clone();
+    let device_config = device.default_input_config()?;
+    println!("[DEFAULT AUDIO CONFIG] {device_config:?}");
 
-    let stream = device.build_input_stream(
-        &dev_config.into(),
-        move |samples: &[f32], _: &_| {
-            handle_input(samples, &mut beat_tracker, &audio_data_arc1, &config)
-        },
-        err_fn,
-        None,
-    )?;
-
+    let sample_rate = device_config.sample_rate();
+    let (producer, consumer) = RingBuffer::new((sample_rate * RING_SECONDS) as usize);
+    let shared = Arc::new(Shared::default());
+    let format = device_config.sample_format();
+    let stream_config = device_config.config();
+    // one stream type per sample format
+    macro_rules! build {
+        ($sample:ty) => {
+            build_stream::<$sample>(device, stream_config, producer, &shared)
+        };
+    }
+    let stream = match format {
+        SampleFormat::I8 => build!(i8),
+        SampleFormat::I16 => build!(i16),
+        SampleFormat::I24 => build!(cpal::I24),
+        SampleFormat::I32 => build!(i32),
+        SampleFormat::I64 => build!(i64),
+        SampleFormat::U8 => build!(u8),
+        SampleFormat::U16 => build!(u16),
+        SampleFormat::U24 => build!(cpal::U24),
+        SampleFormat::U32 => build!(u32),
+        SampleFormat::U64 => build!(u64),
+        SampleFormat::F32 => build!(f32),
+        SampleFormat::F64 => build!(f64),
+        _ => return Err(RTSonicError::UnsupportedSampleFormat(format)),
+    }?;
+    let analyzer = Analyzer::new(sample_rate, &config);
+    let thread =
+        spawn_analysis(consumer, analyzer, Arc::clone(&shared)).map_err(RTSonicError::Thread)?;
     stream.play()?;
 
-    Ok(AudioAnalysis::new(audio_data_arc, stream))
+    Ok(AudioAnalysis::new(shared, stream, thread))
 }
 
-fn handle_input(
-    samples: &[f32],
-    beat_tracker: &mut BeatTracker<NOVELTY_SAMPLES>,
-    audio_data: &Arc<Mutex<Data>>,
-    config: &Config,
-) {
-    // every 2 because stereo
-    for samples_lr in samples.chunks(2) {
-        // avg left right channels
-        let sample = (samples_lr[0] + samples_lr[1]) * 0.5;
-
-        beat_tracker.buffer.current_samples.push_back(sample);
-        beat_tracker.buffer.new_samples_count += 1;
-
-        if beat_tracker.buffer.current_samples.len() >= FFT_SIZE
-            && beat_tracker.buffer.new_samples_count >= SOUND_SAMPLES_PER_NOVELTY_SAMPLE
-        {
-            // advance clock
-            if let Some(clock) = beat_tracker.clock.as_mut() {
-                let dt =
-                    beat_tracker.buffer.new_samples_count as f32 / config.get_sampling_frequency();
-                clock.advance(dt);
+/// Opens an input stream of samples of type `T`. Its callback only downmixes them into the ring
+/// buffer, without locking nor allocating, so that it always returns in time.
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    mut producer: Producer<f32>,
+    shared: &Arc<Shared>,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = usize::from(config.channels);
+    let data_shared = Arc::clone(shared);
+    let error_shared = Arc::clone(shared);
+    device.build_input_stream(
+        config,
+        move |samples: &[T], _: &_| {
+            let frames = samples.len() / channels;
+            let room = frames.min(producer.slots());
+            if room < frames {
+                // the analysis fell behind: the rest of this audio is lost
+                data_shared.dropouts.fetch_add(1, Relaxed);
             }
+            if let Ok(chunk) = producer.write_chunk_uninit(room) {
+                chunk.fill_from_iter(downmix(samples, channels));
+            }
+        },
+        move |err| match err.kind() {
+            ErrorKind::Xrun => {
+                error_shared.dropouts.fetch_add(1, Relaxed);
+            }
+            _ => log::warn!("audio stream error: {err}"),
+        },
+        None,
+    )
+}
 
-            beat_tracker.buffer.new_samples_count = 0;
-
-            let prev_fft = beat_tracker.buffer.output.clone();
-
-            beat_tracker.buffer.input = beat_tracker
-                .buffer
-                .current_samples
-                .iter()
-                .enumerate()
-                // apply window
-                .map(|(i, &s)| s * beat_tracker.buffer.window_fn[i])
-                .collect();
-
-            beat_tracker
-                .buffer
-                .r2c
-                .process_with_scratch(
-                    &mut beat_tracker.buffer.input,
-                    &mut beat_tracker.buffer.output,
-                    &mut beat_tracker.buffer.scratch,
-                )
-                .unwrap();
-
-            // spectral flux
-            let sf: f32 = prev_fft
-                .iter()
-                .zip(&beat_tracker.buffer.output)
-                .enumerate()
-                .skip(1)
-                .map(|(i, (prev, curr))| {
-                    // todo: split spectral flux for different frequency ranges
-                    let _f = i as f32 * config.get_sampling_frequency() as f32 / FFT_SIZE as f32;
-                    (curr.norm() - prev.norm()).max(0.0)
-                })
-                .sum();
-
-            beat_tracker.push_new_sample(sf);
-
-            if beat_tracker.is_ready() {
-                let detected_bpm = beat_tracker.find_best_bpm(config);
-
-                if let Some(bpm) = detected_bpm {
-                    // 60 / bpm -> beat delta in s
-                    // SOUND_SAMPLES_PER_NOVELTY_SAMPLE / f -> novelty delta in s
-                    let approx_bpm = ((60.0 / bpm)
-                        / (SOUND_SAMPLES_PER_NOVELTY_SAMPLE as f32
-                            / config.get_sampling_frequency()))
-                        as usize;
-
-                    beat_tracker.update(approx_bpm);
-                    beat_tracker.previous_bpm_meaures.push_back(bpm);
-
-                    let phase = beat_tracker.compute_phase(config);
-                    let bpms_std = beat_tracker.previous_bpms_std();
-                    match beat_tracker.clock.as_mut() {
-                        None => beat_tracker.clock = Some(Clock::new(bpm, phase)),
-                        Some(clock) => clock.update(bpm, phase, 0.001, 0.0001),
+/// Starts the thread that analyses the audio of the ring buffer and publishes the readings. It
+/// stops when told to, or once the audio callback is gone and the ring buffer is empty.
+fn spawn_analysis(
+    mut consumer: Consumer<f32>,
+    mut analyzer: Analyzer,
+    shared: Arc<Shared>,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("rt_sonic".to_string())
+        .spawn(move || {
+            while !shared.stop.load(Relaxed) {
+                // checked before `slots`: audio written before the callback went away is then seen
+                let abandoned = consumer.is_abandoned();
+                let available = consumer.slots();
+                if available == 0 {
+                    if abandoned {
+                        return;
                     }
+                    thread::sleep(POLL_INTERVAL);
+                    continue;
                 }
 
-                // update beat data
-                let mut audio_data = audio_data.lock().unwrap();
-                let clock = beat_tracker.clock.as_ref().unwrap();
-                audio_data.phase = clock.get_phase();
-                audio_data.bpm = Some(clock.get_bpm());
-                audio_data.onset_count = clock.get_onset_count();
+                let chunk = consumer
+                    .read_chunk(available)
+                    .expect("`available` samples are readable");
+                let (first, second) = chunk.as_slices();
+                analyzer.process(first.iter().chain(second).copied());
+                chunk.commit_all();
 
-                if let Some(external_bpm) = audio_data.approx_bpm.take() {
-                    beat_tracker
-                        .clock
-                        .as_mut()
-                        .unwrap()
-                        .override_bpm(external_bpm);
+                if let Some(bpm) = lock(&shared.bpm_hint).take() {
+                    analyzer.set_bpm(bpm);
                 }
+                *lock(&shared.data) = analyzer.data();
             }
+        })
+}
 
-            let mut audio_data = audio_data.lock().unwrap();
-            audio_data.spectral_flux = sf / 10.0;
+/// Mono `f32` samples of interleaved frames of `channels` samples: the mean of each frame.
+pub(crate) fn downmix<T>(samples: &[T], channels: usize) -> impl Iterator<Item = f32> + '_
+where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    samples
+        .chunks_exact(channels)
+        .map(move |frame| frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::tests::click_track;
+
+    #[test]
+    fn downmix_averages_channels() {
+        let stereo = [0.5f32, -0.5, 1.0, 0.0];
+        assert_eq!(downmix(&stereo, 2).collect::<Vec<_>>(), [0.0, 0.5]);
+        let mono = [0.25f32, 0.75, -1.0];
+        assert_eq!(downmix(&mono, 1).collect::<Vec<_>>(), mono);
+        let i16_stereo = [i16::MAX, i16::MAX, 0, 0];
+        let mixed: Vec<f32> = downmix(&i16_stereo, 2).collect();
+        assert!((mixed[0] - 1.0).abs() < 1e-3 && mixed[1] == 0.0);
+    }
+
+    #[test]
+    fn analysis_thread_reads_the_ring_buffer() {
+        let (mut producer, consumer) = RingBuffer::new(48000);
+        let shared = Arc::new(Shared::default());
+        let analyzer = Analyzer::new(48000, &Config::default());
+        let thread = spawn_analysis(consumer, analyzer, Arc::clone(&shared)).unwrap();
+
+        // the hint is taken by the thread and starts the clock before any tempo is found
+        *lock(&shared.bpm_hint) = Some(128.0);
+        for block in click_track(48000.0, 128.0, 25.0, false).chunks(480) {
+            while producer.slots() < block.len() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            producer.push_entire_slice(block).unwrap();
         }
+        // the callback goes away: the thread analyses what is left, then stops
+        drop(producer);
+        thread.join().unwrap();
+
+        assert!(lock(&shared.bpm_hint).is_none());
+        let bpm = lock(&shared.data).bpm.expect("a tempo");
+        assert!((bpm - 128.0).abs() < 0.5, "found {bpm} BPM");
     }
 }

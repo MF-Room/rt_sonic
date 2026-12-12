@@ -1,66 +1,103 @@
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 
-/// Audio analysis data structure
-#[derive(Clone, Default, Debug)]
+/// One reading of the analysis.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Data {
+    /// Onset strength of the last hop (spectral flux, divided by 10).
     pub spectral_flux: f32,
+    /// Tempo of the beat clock, `None` until a tempo is found or given.
     pub bpm: Option<f32>,
+    /// Position within the current beat, in `[0, 1)`: 0 is on the beat.
     pub phase: f32,
+    /// Beats counted since the beat clock started.
     pub onset_count: u64,
-    pub approx_bpm: Option<f32>,
+    /// Times audio was lost so far: the device reported an overrun (on macOS, an audio callback
+    /// of the device took too long), or the analysis fell more than 2 s behind.
+    pub dropouts: u64,
 }
 
-/// Main audio analysis structure
+/// State shared by the audio callback, the analysis thread and [`AudioAnalysis`].
+#[derive(Default)]
+pub(crate) struct Shared {
+    /// Last reading of the analysis thread (without `dropouts`).
+    pub(crate) data: Mutex<Data>,
+    /// Tempo given by the user, taken by the analysis thread.
+    pub(crate) bpm_hint: Mutex<Option<f32>>,
+    /// Counted by the audio callback and the stream's error callback.
+    pub(crate) dropouts: AtomicU64,
+    /// Tells the analysis thread to stop.
+    pub(crate) stop: AtomicBool,
+}
+
+/// Locks `mutex`. The data stays valid even if a thread panicked while holding it.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Running analysis of an input device, returned by [`init`](crate::init). Dropping it stops the
+/// audio stream and the analysis thread.
 pub struct AudioAnalysis {
-    data: Arc<Mutex<Data>>,
-    _stream: cpal::platform::Stream,
+    shared: Arc<Shared>,
+    stream: Option<cpal::Stream>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl AudioAnalysis {
-    /// Create a new AudioAnalysis instance
-    pub(crate) fn new(data: Arc<Mutex<Data>>, stream: cpal::platform::Stream) -> Self {
+    pub(crate) fn new(shared: Arc<Shared>, stream: cpal::Stream, thread: JoinHandle<()>) -> Self {
         Self {
-            data,
-            _stream: stream,
+            shared,
+            stream: Some(stream),
+            thread: Some(thread),
         }
     }
 
-    /// Get the current audio analysis data
-    pub fn get_data(&self) -> Arc<Mutex<Data>> {
-        Arc::clone(&self.data)
+    /// All the values of the last reading, taken together.
+    pub fn snapshot(&self) -> Data {
+        Data {
+            dropouts: self.shared.dropouts.load(Relaxed),
+            ..*lock(&self.shared.data)
+        }
     }
 
-    /// Get the instantaneous spectral flux
+    /// Onset strength of the last hop.
     pub fn get_spectral_flux(&self) -> f32 {
-        let data = self.data.lock().unwrap();
-        data.spectral_flux
+        self.snapshot().spectral_flux
     }
 
-    /// Get the guessed BPM value
+    /// Tempo of the beat clock, `None` until a tempo is found or given.
     pub fn get_bpm(&self) -> Option<f32> {
-        let data = self.data.lock().unwrap();
-        data.bpm
+        self.snapshot().bpm
     }
 
-    // /// Get the most probable BPM value
-    // pub fn get_bpms(&self) -> Vec<f32> {
-    //     let data = self.data.lock().unwrap();
-    //     data.bpms.clone()
-    // }
-
-    /// Get the ratio to next beat
+    /// Position within the current beat, in `[0, 1)`: 0 is on the beat.
     pub fn get_phase(&self) -> f32 {
-        let data = self.data.lock().unwrap();
-        data.phase
+        self.snapshot().phase
     }
 
-    pub fn set_approximate_bpm_value(&mut self, approx_bpm: f32) {
-        let mut data = self.data.lock().unwrap();
-        data.approx_bpm = Some(approx_bpm);
-    }
-
+    /// Beats counted since the beat clock started.
     pub fn get_onset_count(&self) -> u64 {
-        let data = self.data.lock().unwrap();
-        data.onset_count
+        self.snapshot().onset_count
+    }
+
+    /// Sets the tempo of the beat clock, starting the clock if no tempo was found yet. Use it when
+    /// the tempo found is half or double the real one: tempos measured more than 10 % away from the
+    /// clock's are ignored. A value that is not a positive number is ignored.
+    pub fn set_approximate_bpm_value(&self, approx_bpm: f32) {
+        if approx_bpm.is_finite() && approx_bpm > 0.0 {
+            *lock(&self.shared.bpm_hint) = Some(approx_bpm);
+        }
+    }
+}
+
+impl Drop for AudioAnalysis {
+    fn drop(&mut self) {
+        drop(self.stream.take());
+        self.shared.stop.store(true, Relaxed);
+        if let Some(thread) = self.thread.take() {
+            // if it panicked, the panic was already reported
+            let _ = thread.join();
+        }
     }
 }
