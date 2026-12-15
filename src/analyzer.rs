@@ -49,7 +49,7 @@ impl Analyzer {
             .collect();
 
         // bin k holds frequency k * sample_rate / FFT_SIZE; bin 0 (DC offset) is never used
-        let (min_freq, max_freq) = config.get_spectral_flux_frequency_range();
+        let (min_freq, max_freq) = config.spectral_flux_frequency_range();
         let bin_freq = sample_rate / FFT_SIZE as f32;
         let nyquist_bin = FFT_SIZE / 2;
         let first = (1..=nyquist_bin)
@@ -99,7 +99,7 @@ impl Analyzer {
             spectral_flux: self.spectral_flux / SPECTRAL_FLUX_SCALE,
             bpm: clock.map(|c| c.bpm()),
             phase: clock.map_or(0.0, |c| c.phase()),
-            onset_count: clock.map_or(0, |c| c.beats()),
+            beat_count: clock.map_or(0, |c| c.beats()),
             // counted by the audio stream, see `AudioAnalysis::snapshot`
             dropouts: 0,
         }
@@ -384,10 +384,10 @@ pub(crate) mod tests {
         );
 
         for pair in last_10_s.windows(2) {
-            let step = pair[1].1.onset_count - pair[0].1.onset_count;
+            let step = pair[1].1.beat_count - pair[0].1.beat_count;
             assert!(step <= 1, "{bpm} BPM: {step} beats in one block");
         }
-        let counted = last_10_s.last().unwrap().1.onset_count - last_10_s[0].1.onset_count;
+        let counted = last_10_s.last().unwrap().1.beat_count - last_10_s[0].1.beat_count;
         let expected = (last_10_s.last().unwrap().0 - last_10_s[0].0) * bpm / 60.0;
         assert!(
             (counted as f32 - expected).abs() <= 1.0,
@@ -635,6 +635,6 @@ pub(crate) mod tests {
         analyzer.process(std::iter::repeat_n(0.0, 22050));
         let data = analyzer.data();
         assert_eq!(data.bpm, Some(128.0));
-        assert_eq!(data.onset_count, 1);
+        assert_eq!(data.beat_count, 1);
     }
 }
