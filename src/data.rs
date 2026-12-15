@@ -4,6 +4,7 @@ use std::thread::JoinHandle;
 
 /// One reading of the analysis.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Data {
     /// Onset strength of the last hop (spectral flux, divided by 10).
     pub spectral_flux: f32,
@@ -12,7 +13,7 @@ pub struct Data {
     /// Position within the current beat, in `[0, 1)`: 0 is on the beat.
     pub phase: f32,
     /// Beats counted since the beat clock started.
-    pub onset_count: u64,
+    pub beat_count: u64,
     /// Times audio was lost so far: the device reported an overrun (on macOS, an audio callback
     /// of the device took too long), or the analysis fell more than 2 s behind.
     pub dropouts: u64,
@@ -62,23 +63,23 @@ impl AudioAnalysis {
     }
 
     /// Onset strength of the last hop.
-    pub fn get_spectral_flux(&self) -> f32 {
+    pub fn spectral_flux(&self) -> f32 {
         self.snapshot().spectral_flux
     }
 
     /// Tempo of the beat clock, `None` until a tempo is found or given.
-    pub fn get_bpm(&self) -> Option<f32> {
+    pub fn bpm(&self) -> Option<f32> {
         self.snapshot().bpm
     }
 
     /// Position within the current beat, in `[0, 1)`: 0 is on the beat.
-    pub fn get_phase(&self) -> f32 {
+    pub fn phase(&self) -> f32 {
         self.snapshot().phase
     }
 
     /// Beats counted since the beat clock started.
-    pub fn get_onset_count(&self) -> u64 {
-        self.snapshot().onset_count
+    pub fn beat_count(&self) -> u64 {
+        self.snapshot().beat_count
     }
 
     /// Sets the tempo of the beat clock, starting the clock if no tempo was found yet. Use it when
@@ -86,9 +87,9 @@ impl AudioAnalysis {
     /// closest to the given one, within 10 %. If none is that close, the strongest tempo in the
     /// music takes over after a second, unless it is double or half the given one. A value that is
     /// not a positive number is ignored.
-    pub fn set_approximate_bpm_value(&self, approx_bpm: f32) {
-        if approx_bpm.is_finite() && approx_bpm > 0.0 {
-            *lock(&self.shared.bpm_hint) = Some(approx_bpm);
+    pub fn set_bpm(&self, bpm: f32) {
+        if bpm.is_finite() && bpm > 0.0 {
+            *lock(&self.shared.bpm_hint) = Some(bpm);
         }
     }
 }

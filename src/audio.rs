@@ -11,7 +11,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::analyzer::Analyzer;
 use crate::config::Config;
 use crate::data::{AudioAnalysis, Shared, lock};
-use crate::error::RTSonicError;
+use crate::error::Error;
 
 /// Audio the ring buffer between the audio callback and the analysis thread holds, in seconds.
 const RING_SECONDS: u32 = 2;
@@ -20,26 +20,33 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Starts analysing an input device of the default audio host.
 ///
-/// Lists the input devices on stdout; without a `device_id`, asks for one on the terminal (0 by
-/// default). The device is opened in its default configuration, at any sample rate, channel count
-/// and sample format. Stream errors other than overruns (counted in
-/// [`Data::dropouts`](crate::Data::dropouts)) are logged with the `log` crate.
-pub fn init(config: Config, device_id: Option<u32>) -> Result<AudioAnalysis, RTSonicError> {
+/// `device_id` is the device's position in the host's list of input devices. Without one, lists
+/// the devices on stdout and asks for one on the terminal (0 by default). The device is opened in
+/// its default configuration, at any sample rate, channel count and sample format; the device and
+/// its configuration are logged at the `info` level with the `log` crate, and so are stream errors
+/// other than overruns (counted in [`Data::dropouts`](crate::Data::dropouts)), at the `warn` level.
+pub fn init(config: Config, device_id: Option<u32>) -> Result<AudioAnalysis, Error> {
     let host = cpal::default_host();
     let devices: Vec<_> = host.input_devices()?.collect();
-    for (i, device) in devices.iter().enumerate() {
-        println!("[DEVICE {i}] {}", device.description()?);
-    }
     let device_id = match device_id {
-        Some(id) => id as usize,
-        None => prompt_default("Select Device Id", 0usize)?,
+        Some(id) => id,
+        None => {
+            for (i, device) in devices.iter().enumerate() {
+                println!("[DEVICE {i}] {}", device.description()?);
+            }
+            prompt_default("Select Device Id", 0)?
+        }
     };
-    let device = devices
-        .get(device_id)
-        .ok_or(RTSonicError::InvalidDevice(device_id))?;
+    let device = usize::try_from(device_id)
+        .ok()
+        .and_then(|i| devices.get(i))
+        .ok_or(Error::InvalidDevice(device_id))?;
 
     let device_config = device.default_input_config()?;
-    println!("[DEFAULT AUDIO CONFIG] {device_config:?}");
+    log::info!(
+        "input device {device_id} ({}): {device_config:?}",
+        device.description()?
+    );
 
     let sample_rate = device_config.sample_rate();
     let (producer, consumer) = RingBuffer::new((sample_rate * RING_SECONDS) as usize);
@@ -65,11 +72,10 @@ pub fn init(config: Config, device_id: Option<u32>) -> Result<AudioAnalysis, RTS
         SampleFormat::U64 => build!(u64),
         SampleFormat::F32 => build!(f32),
         SampleFormat::F64 => build!(f64),
-        _ => return Err(RTSonicError::UnsupportedSampleFormat(format)),
+        _ => return Err(Error::UnsupportedSampleFormat(format)),
     }?;
     let analyzer = Analyzer::new(sample_rate, &config);
-    let thread =
-        spawn_analysis(consumer, analyzer, Arc::clone(&shared)).map_err(RTSonicError::Thread)?;
+    let thread = spawn_analysis(consumer, analyzer, Arc::clone(&shared)).map_err(Error::Thread)?;
     stream.play()?;
 
     Ok(AudioAnalysis::new(shared, stream, thread))

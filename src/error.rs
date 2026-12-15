@@ -1,8 +1,7 @@
-use thiserror::Error;
-
 /// Errors returned by [`init`](crate::init).
-#[derive(Error, Debug)]
-pub enum RTSonicError {
+#[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
+pub enum Error {
     /// The audio backend failed: listing the devices, reading the configuration of the device, or
     /// opening or starting its stream.
     #[error("audio error: {0}")]
@@ -12,7 +11,7 @@ pub enum RTSonicError {
     ReadLine(#[from] promptly::ReadlineError),
     /// No input device has this id.
     #[error("no input device with id {0}")]
-    InvalidDevice(usize),
+    InvalidDevice(u32),
     /// The analysis thread could not be started.
     #[error("could not start the analysis thread: {0}")]
     Thread(std::io::Error),

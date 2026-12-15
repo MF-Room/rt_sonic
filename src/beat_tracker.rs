@@ -140,7 +140,7 @@ fn challenges(strongest: Candidate, followed: Option<Candidate>, clock_bpm: f32)
 impl BeatTracker {
     /// Creates a tracker for novelty values `hop_duration` seconds apart.
     pub(crate) fn new(hop_duration: f32, config: &Config) -> Self {
-        let (min_bpm, max_bpm) = config.get_bpm_range();
+        let (min_bpm, max_bpm) = config.bpm_range();
         let lag = |bpm: f32| 60.0 / (bpm * hop_duration);
         // a peak is compared to its smoothed neighbours, `SMOOTHING` reaches 2 lags further; long
         // lags overlap too little to be measured

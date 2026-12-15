@@ -50,12 +50,12 @@ impl Config {
     }
 
     /// Frequency range, in Hz, whose onsets are tracked.
-    pub fn get_spectral_flux_frequency_range(&self) -> (f32, f32) {
+    pub fn spectral_flux_frequency_range(&self) -> (f32, f32) {
         (self.spectral_flux_min_freq, self.spectral_flux_max_freq)
     }
 
     /// Range of tempos, in BPM, that can be detected.
-    pub fn get_bpm_range(&self) -> (f32, f32) {
+    pub fn bpm_range(&self) -> (f32, f32) {
         (self.min_bpm, self.max_bpm)
     }
 }

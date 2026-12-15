@@ -43,7 +43,7 @@ fn run(mut terminal: DefaultTerminal, analysis: &AudioAnalysis) -> std::io::Resu
             }
             KeyCode::Enter => {
                 if let Ok(bpm) = bpm_input.parse() {
-                    analysis.set_approximate_bpm_value(bpm);
+                    analysis.set_bpm(bpm);
                 }
                 bpm_input.clear();
             }
@@ -69,7 +69,7 @@ fn draw(frame: &mut Frame, data: &Data, bpm_input: &str) {
     frame.render_widget(beat_gauge, beat);
 
     let tempo_text = match data.bpm {
-        Some(bpm) => format!("{bpm:.1} BPM, beat {}", data.onset_count),
+        Some(bpm) => format!("{bpm:.1} BPM, beat {}", data.beat_count),
         None => "searching...".to_string(),
     } + &format!(" ({} dropouts)", data.dropouts);
     frame.render_widget(
